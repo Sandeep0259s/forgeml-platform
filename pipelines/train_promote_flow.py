@@ -16,6 +16,7 @@ from forgeml.data.validate import DataValidationError, validate_and_prepare_spli
 from forgeml.evaluation.evaluator import EvaluationReport, evaluate_candidate
 from forgeml.evaluation.gate import GateDecision, run_promotion_gate
 from forgeml.export.bundle import package_and_promote
+from forgeml.progress import get_active_progress
 from forgeml.trainers.base import load_data_bundle
 from forgeml.trainers.registry import create_trainer
 
@@ -312,13 +313,26 @@ def train_promote_flow(
             mlflow.log_artifact(str(compiled_path), artifact_path="config")
 
         stages: list[dict[str, Any]] = []
+        tracker = get_active_progress()
 
+        if tracker is not None:
+            tracker.start_stage(
+                1, f"Validating schema, cleaning & checking leakage ({config.dataset.path})..."
+            )
         try:
             stage_1 = validate_and_split_stage(config, processed_root=processed_root)
-        except DataValidationError:
+        except DataValidationError as exc:
             mlflow.set_tag("forgeml.status", "failed_stage_1_validation")
+            if tracker is not None:
+                tracker.fail(f"Stage 1 validation failed: {exc}")
             raise
         stages.append(stage_1)
+        if tracker is not None:
+            counts = stage_1.get("row_counts", {})
+            tracker.finish_stage(
+                1,
+                f"Validated splits={counts} · hash={stage_1.get('dataset_hash', 'dry_run')}",
+            )
 
         if "dataset_hash" in stage_1:
             mlflow.log_param("dataset_hash", stage_1["dataset_hash"])
@@ -327,6 +341,8 @@ def train_promote_flow(
             mlflow.log_artifact(stage_1["report_path"], artifact_path="validation")
 
         if stop_after_stage >= 2:
+            if tracker is not None:
+                tracker.start_stage(2, f"Training {config.adapter} ({config.task_type})...")
             stage_2 = train_stage(
                 config,
                 stage_1,
@@ -335,10 +351,28 @@ def train_promote_flow(
             )
             stages.append(stage_2)
             _log_stage2_to_mlflow(stage_2)
+            if tracker is not None:
+                tracker.update_metrics(
+                    {
+                        "train_loss": stage_2.get("train_loss"),
+                        "val_loss": stage_2.get("val_loss"),
+                        "peak_vram_mb": stage_2.get("peak_vram_mb", 0.0),
+                        "device_used": stage_2.get("device_used", "cpu"),
+                    }
+                )
+                tracker.finish_stage(
+                    2,
+                    f"Trained {config.adapter} on {stage_2.get('device_used', 'cpu')} "
+                    f"in {stage_2.get('training_time_sec', 0.0):.2f}s",
+                )
         else:
             stage_2 = {}
 
         if stop_after_stage >= 3:
+            if tracker is not None:
+                tracker.start_stage(
+                    3, "Computing metrics, SHAP importances, plots & promotion gate..."
+                )
             stage_3 = evaluate_and_gate_stage(
                 config,
                 stage_1,
@@ -348,10 +382,29 @@ def train_promote_flow(
             )
             stages.append(stage_3)
             _log_stage3_to_mlflow(stage_3)
+            if tracker is not None:
+                gate_ok = bool(stage_3.get("gate_passed", True))
+                tracker.update_metrics(
+                    {
+                        "primary_metric": stage_3.get("primary_metric"),
+                        "primary_score": stage_3.get("primary_score"),
+                        "baseline_score": stage_3.get("baseline_score"),
+                        "gate_delta": stage_3.get("delta"),
+                    }
+                )
+                tracker.finish_stage(
+                    3,
+                    str(stage_3.get("reason", "Evaluation complete")),
+                    status="completed" if gate_ok else "rejected",
+                )
         else:
             stage_3 = {}
 
         if stop_after_stage >= 4:
+            if tracker is not None:
+                tracker.start_stage(
+                    4, f"Packaging {config.export.format} bundle & checking prod/{config.model_id}"
+                )
             stage_4 = bundle_and_promote_stage(
                 config,
                 stage_1,
@@ -363,6 +416,15 @@ def train_promote_flow(
             )
             stages.append(stage_4)
             _log_stage4_to_mlflow(stage_4)
+            if tracker is not None:
+                promoted = bool(stage_4.get("promoted", False))
+                tracker.finish_stage(
+                    4,
+                    f"Promoted to prod/{config.model_id}"
+                    if promoted
+                    else f"Archived rejected bundle at {stage_4.get('bundle_dir', '')}",
+                    status="completed" if promoted else "rejected",
+                )
         else:
             stage_4 = {}
 

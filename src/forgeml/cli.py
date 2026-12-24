@@ -225,14 +225,18 @@ def wizard(
         bool,
         typer.Option("--yes", "-y", help="Accept recommendations without interactive prompts."),
     ] = False,
+    port: Annotated[
+        int,
+        typer.Option("--port", help="Port for the unified ForgeML Studio web UI."),
+    ] = 5000,
 ) -> None:
-    """Launch the Guided Setup Wizard (Streamlit UI by default, or --cli for terminal mode)."""
+    """Launch the unified ForgeML Studio UI (or --cli for terminal wizard mode)."""
     from forgeml.wizard.app import launch_streamlit_ui, run_cli_wizard
 
     use_cli = cli or dataset is not None or yes
     if not use_cli:
         if importlib.util.find_spec("streamlit") is not None:
-            exit_code = launch_streamlit_ui()
+            exit_code = launch_streamlit_ui(port=port)
             if exit_code != 0:
                 raise typer.Exit(code=exit_code)
             return
@@ -258,15 +262,35 @@ def wizard(
 
 
 @app.command()
+def ui(
+    prod_dir: Annotated[
+        Path,
+        typer.Option("--prod-dir", help="Production bundles directory to serve."),
+    ] = Path("prod"),
+    host: Annotated[str, typer.Option("--host", help="Bind host.")] = "127.0.0.1",
+    port: Annotated[
+        int, typer.Option("--port", help="Port for unified ForgeML Control Plane.")
+    ] = 5000,
+) -> None:
+    """Launch the unified MLflow-style ForgeML Control Plane + Serving API on port 5000."""
+    import uvicorn
+
+    from forgeml.serving.app import create_app
+
+    api = create_app(prod_dir=prod_dir)
+    uvicorn.run(api, host=host, port=port)
+
+
+@app.command()
 def serve(
     prod_dir: Annotated[
         Path,
         typer.Option("--prod-dir", help="Production bundles directory to serve."),
     ] = Path("prod"),
     host: Annotated[str, typer.Option("--host", help="Bind host.")] = "127.0.0.1",
-    port: Annotated[int, typer.Option("--port", help="Bind port.")] = 8000,
+    port: Annotated[int, typer.Option("--port", help="Bind port.")] = 5000,
 ) -> None:
-    """Launch the FastAPI serving server for promoted models under prod/."""
+    """Launch the ForgeML Control Plane & FastAPI serving server."""
     import uvicorn
 
     from forgeml.serving.app import create_app

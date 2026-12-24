@@ -25,11 +25,11 @@ make run CONFIG=configs/runs/<run_id>.yaml
 forgeml inspect-prod
 ```
 
-Launch local MLflow UI or FastAPI Serving layer:
+Launch the unified **ForgeML Studio** (Guided Wizard + MLflow Experiments + Live Serving Playground + Prod Registry in one page at `http://127.0.0.1:5000`):
 
 ```bash
-make mlflow      # http://127.0.0.1:5000
-make serve       # http://127.0.0.1:8000/docs
+make ui          # http://127.0.0.1:5000 (single unified web app)
+make serve       # optional standalone REST API at http://127.0.0.1:8000/docs
 make docker-up   # MLflow + FastAPI via Docker Compose
 ```
 

@@ -30,6 +30,7 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import LabelEncoder, OneHotEncoder
 
 from forgeml.config import CleaningConfig, RunConfig
+from forgeml.progress import get_active_progress
 from forgeml.trainers.base import (
     BaseTrainer,
     DataBundle,
@@ -103,11 +104,53 @@ def build_tabular_preprocessor(
     return ColumnTransformer(transformers=transformers, remainder="drop")
 
 
+def _build_xgb_live_callback(
+    xgb_mod: Any,
+    *,
+    total_rounds: int,
+    label_prefix: str = "Boosting round",
+    record_curve: bool = True,
+) -> Any | None:
+    tracker = get_active_progress()
+    if tracker is None:
+        return None
+
+    class _XGBLiveProgressCallback(xgb_mod.callback.TrainingCallback):
+        def after_iteration(self, model: Any, epoch: int, evals_log: dict[str, Any]) -> bool:
+            step = epoch + 1
+            tr_series = next(iter(evals_log.get("validation_0", {}).values()), [])
+            va_series = next(iter(evals_log.get("validation_1", {}).values()), [])
+            tr_val = float(tr_series[-1]) if tr_series else None
+            va_val = float(va_series[-1]) if va_series else None
+            detail = f"{label_prefix} {step}/{total_rounds}"
+            if tr_val is not None:
+                detail += f" · train_loss={tr_val:.4f}"
+            if va_val is not None:
+                detail += f" · val_loss={va_val:.4f}"
+            if record_curve:
+                tracker.record_step(
+                    step=step,
+                    total_steps=total_rounds,
+                    train_loss=tr_val,
+                    val_loss=va_val,
+                    detail=detail,
+                )
+            else:
+                tracker.record_step(step=step, total_steps=total_rounds, detail=detail)
+            if step == 1 or step == total_rounds or step % max(1, total_rounds // 6) == 0:
+                tracker.log(f"[Stage 2] {detail}")
+            return False
+
+    return _XGBLiveProgressCallback()
+
+
 def _default_xgboost_factory(
     config: RunConfig,
     *,
     n_classes: int | None,
     device: str,
+    live_label: str = "Boosting round",
+    record_curve: bool = True,
 ) -> Any:
     try:
         import xgboost as xgb
@@ -123,6 +166,18 @@ def _default_xgboost_factory(
     if device == "cuda" and "device" not in hparams:
         hparams.setdefault("tree_method", "hist")
         hparams["device"] = "cuda"
+
+    total_rounds = int(hparams.get("n_estimators", 100))
+    cb = _build_xgb_live_callback(
+        xgb,
+        total_rounds=total_rounds,
+        label_prefix=live_label,
+        record_curve=record_curve,
+    )
+    if cb is not None:
+        existing_cbs = list(hparams.get("callbacks") or [])
+        existing_cbs.append(cb)
+        hparams["callbacks"] = existing_cbs
 
     if config.task_type == "regression":
         hparams.setdefault("eval_metric", "rmse")
@@ -207,6 +262,8 @@ class XGBoostTrainer(BaseTrainer):
         X_val: pd.DataFrame | None = None,
         y_val: np.ndarray | None = None,
         device: str,
+        live_label: str = "Boosting round",
+        record_curve: bool = True,
     ) -> tuple[Pipeline, list[dict[str, float]], float | None, float | None]:
         preprocessor = build_tabular_preprocessor(
             self.numeric_columns_,
@@ -214,11 +271,13 @@ class XGBoostTrainer(BaseTrainer):
             self.config.cleaning,
         )
         X_train_t = preprocessor.fit_transform(X_train)
-        estimator = self._estimator_factory(
-            self.config,
-            n_classes=self.n_classes_,
-            device=device,
-        )
+        factory_sig = inspect.signature(self._estimator_factory)
+        factory_kwargs: dict[str, Any] = {"n_classes": self.n_classes_, "device": device}
+        if "live_label" in factory_sig.parameters:
+            factory_kwargs["live_label"] = live_label
+        if "record_curve" in factory_sig.parameters:
+            factory_kwargs["record_curve"] = record_curve
+        estimator = self._estimator_factory(self.config, **factory_kwargs)
 
         fit_kwargs: dict[str, Any] = {}
         fit_sig = inspect.signature(estimator.fit)
@@ -232,6 +291,9 @@ class XGBoostTrainer(BaseTrainer):
                 fit_kwargs["verbose"] = False
 
         estimator.fit(X_train_t, y_train, **fit_kwargs)
+        # Strip transient live-progress callbacks so exported model.joblib stays cleanly picklable
+        if hasattr(estimator, "callbacks") and estimator.callbacks:
+            estimator.set_params(callbacks=None)
         pipeline = Pipeline([("preprocessor", preprocessor), ("estimator", estimator)])
 
         loss_history: list[dict[str, float]] = []
@@ -350,7 +412,8 @@ class XGBoostTrainer(BaseTrainer):
             else None
         )
 
-        for fold in folds:
+        tracker = get_active_progress()
+        for fold_idx, fold in enumerate(folds, start=1):
             val_mask = (train_df["cv_fold"] == fold).to_numpy()
             tr_mask = ~val_mask
             X_f_tr = train_df.loc[tr_mask, self.feature_columns_]
@@ -358,12 +421,23 @@ class XGBoostTrainer(BaseTrainer):
             X_f_val = train_df.loc[val_mask, self.feature_columns_]
             y_f_val = y_train[val_mask]
 
+            if tracker is not None:
+                tracker.log(f"[Stage 2] Training CV fold {fold_idx}/{len(folds)}...")
             fold_pipe, _, _, _ = self._fit_single_pipeline(
-                X_f_tr, y_f_tr, X_val=X_f_val, y_val=y_f_val, device=device
+                X_f_tr,
+                y_f_tr,
+                X_val=X_f_val,
+                y_val=y_f_val,
+                device=device,
+                live_label=f"CV Fold {fold_idx}/{len(folds)} round",
+                record_curve=(fold_idx == len(folds)),
             )
             oof_preds[val_mask] = fold_pipe.predict(X_f_val)
             if oof_proba is not None and hasattr(fold_pipe, "predict_proba"):
                 oof_proba[val_mask] = fold_pipe.predict_proba(X_f_val)
+
+        if tracker is not None:
+            tracker.log("[Stage 2] Refitting final XGBoost model on full training split...")
 
         raw = _compute_metrics(
             y_true=y_train,

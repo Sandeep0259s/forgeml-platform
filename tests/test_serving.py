@@ -94,7 +94,15 @@ def test_serving_endpoints_envelope_422_and_hot_reload(tmp_path: Path) -> None:
     api = create_app(prod_dir=prod_root)
     client = TestClient(api)
 
-    # Health & discovery endpoints
+    # Health & discovery endpoints + unified Control Plane UI
+    index_res = client.get("/")
+    assert index_res.status_code == 200
+    assert "ForgeML" in index_res.text
+
+    reg_res = client.get("/api/registry")
+    assert reg_res.status_code == 200
+    assert any(m["model_id"] == "liver_risk" for m in reg_res.json()["promoted"])
+
     health = client.get("/health")
     assert health.status_code == 200
     assert "liver_risk" in health.json()["models"]
@@ -240,3 +248,29 @@ def test_serving_qlora_llm_bundle_and_422_validation(tmp_path: Path) -> None:
 
     missing_prompt = client.post("/predict/clinical_llm", json={"wrong_key": "hi"})
     assert missing_prompt.status_code == 422
+
+
+def test_live_progress_tracker_and_jobs_api(tmp_path: Path) -> None:
+    from forgeml.progress import RunProgressRegistry
+
+    reg = RunProgressRegistry()
+    prog = reg.create(run_id="demo_v1", model_id="demo_m", adapter="xgboost_clf")
+    prog.start_stage(1, "Validating dataset...")
+    prog.finish_stage(1, "Validated 100 rows")
+    prog.start_stage(2, "Training xgboost_clf...")
+    prog.record_step(step=5, total_steps=10, train_loss=0.42, val_loss=0.45, detail="Round 5/10")
+    snap = prog.snapshot()
+
+    assert snap["progress_pct"] > 40.0
+    assert snap["current_step"] == 5
+    assert snap["total_steps"] == 10
+    assert snap["live_loss"][-1]["train_loss"] == 0.42
+    assert snap["live_loss"][-1]["val_loss"] == 0.45
+    assert snap["stages"][0]["status"] == "completed"
+    assert snap["stages"][1]["status"] == "running"
+
+    client = TestClient(create_app(prod_dir=tmp_path / "prod"))
+    jobs_res = client.get("/api/jobs")
+    assert jobs_res.status_code == 200
+    assert jobs_res.json()["jobs"] == []
+    assert client.get("/api/jobs/nonexistent").status_code == 404

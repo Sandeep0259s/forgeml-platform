@@ -12,7 +12,7 @@ import joblib
 import numpy as np
 import pandas as pd
 from fastapi import FastAPI, HTTPException, Request, status
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel, Field
 
 HTTP_422 = getattr(status, "HTTP_422_UNPROCESSABLE_CONTENT", 422)
@@ -319,19 +319,41 @@ def _predict_single(bundle: LoadedModelBundle, payload: dict[str, Any]) -> Predi
     )
 
 
-def create_app(prod_dir: str | Path | None = None) -> FastAPI:
-    """Build the ForgeML FastAPI serving application pointing at prod_dir."""
+def create_app(
+    prod_dir: str | Path | None = None,
+    tracking_uri: str | None = None,
+) -> FastAPI:
+    """Build the unified ForgeML Control Plane (MLflow-style Studio UI + Serving API)."""
+    from forgeml.serving.studio_api import create_studio_router
+
     resolved_prod = Path(prod_dir or os.environ.get("FORGEML_PROD_DIR", "prod"))
+    resolved_tracking = tracking_uri or os.environ.get(
+        "FORGEML_TRACKING_URI", "sqlite:///mlflow.db"
+    )
     store = ModelBundleStore(resolved_prod)
 
     api = FastAPI(
-        title="ForgeML Serving API",
+        title="ForgeML Control Plane & Serving API",
         version="0.1.0",
         description=(
-            "Schema-validated, manifest-driven inference server for promoted ForgeML models."
+            "Unified MLflow-style Control Plane (Wizard, Experiments, Prod Registry) "
+            "and schema-validated FastAPI inference server."
         ),
     )
     api.state.bundle_store = store
+
+    static_index = Path(__file__).resolve().parent / "static" / "index.html"
+
+    @api.get("/", response_class=HTMLResponse, include_in_schema=False)
+    def studio_index() -> HTMLResponse:
+        return HTMLResponse(static_index.read_text(encoding="utf-8"))
+
+    api.include_router(
+        create_studio_router(
+            prod_dir=resolved_prod,
+            tracking_uri=resolved_tracking,
+        )
+    )
 
     @api.get("/health")
     def health() -> dict[str, Any]:

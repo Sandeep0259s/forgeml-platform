@@ -14,6 +14,7 @@ import pandas as pd
 from pydantic import BaseModel, Field
 
 from forgeml.config import RunConfig
+from forgeml.progress import get_active_progress
 from forgeml.trainers.base import (
     BaseTrainer,
     DataBundle,
@@ -228,7 +229,12 @@ class QLoRATrainer(BaseTrainer):
             import torch
             from datasets import Dataset
             from peft import LoraConfig, prepare_model_for_kbit_training
-            from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+            from transformers import (
+                AutoModelForCausalLM,
+                AutoTokenizer,
+                BitsAndBytesConfig,
+                TrainerCallback,
+            )
             from trl import SFTConfig, SFTTrainer
         except ImportError as exc:
             raise ImportError(
@@ -331,6 +337,33 @@ class QLoRATrainer(BaseTrainer):
             trainer_kwargs["processing_class"] = tokenizer
         elif "tokenizer" in trainer_sig.parameters:
             trainer_kwargs["tokenizer"] = tokenizer
+
+        tracker = get_active_progress()
+        if tracker is not None:
+
+            class _QLoRALiveCallback(TrainerCallback):
+                def on_log(self, args: Any, state: Any, control: Any, logs: Any = None, **_: Any):
+                    if not logs:
+                        return
+                    step = int(state.global_step)
+                    total = int(state.max_steps) if state.max_steps else None
+                    tr_l = float(logs["loss"]) if "loss" in logs else None
+                    ev_l = float(logs["eval_loss"]) if "eval_loss" in logs else None
+                    detail = f"QLoRA step {step}" + (f"/{total}" if total else "")
+                    if tr_l is not None:
+                        detail += f" · train_loss={tr_l:.4f}"
+                    if ev_l is not None:
+                        detail += f" · eval_loss={ev_l:.4f}"
+                    tracker.record_step(
+                        step=step,
+                        total_steps=total,
+                        train_loss=tr_l,
+                        val_loss=ev_l,
+                        detail=detail,
+                    )
+                    tracker.log(f"[Stage 2] {detail}")
+
+            trainer_kwargs["callbacks"] = [_QLoRALiveCallback()]
 
         trainer = SFTTrainer(**trainer_kwargs)
         train_output = trainer.train()
