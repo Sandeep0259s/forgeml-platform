@@ -980,22 +980,21 @@ class TabularTrainer(BaseTrainer):
                 if "verbose" in fit_sig.parameters:
                     fit_kwargs["verbose"] = False
 
-        estimator.fit(X_train_t, y_train, **fit_kwargs)
-        # Strip transient live-progress callbacks so exported model.joblib stays cleanly picklable
-        if hasattr(estimator, "callbacks") and estimator.callbacks:
-            with contextlib.suppress(Exception):
-                estimator.set_params(callbacks=None)
-
-        # Optional post-fit probability calibration (Platt sigmoid or Isotonic) strictly on train
+        # Optional probability calibration (Platt sigmoid or Isotonic) strictly on train split;
+        # avoid a throwaway pre-fit when CalibratedClassifierCV will fit CV folds directly.
         cal_method = self.config.evaluation.calibration
-        if (
+        use_calibration = (
             cal_method in {"sigmoid", "isotonic"}
             and self.config.task_type == "classification"
             and len(y_train) >= 15
-        ):
+        )
+        calibrated_ok = False
+        if use_calibration:
             with contextlib.suppress(Exception):
                 min_cls = int(np.min(np.bincount(np.asarray(y_train, dtype=int))))
-                cv_cal = min(3, min_cls)
+                # Stacking already runs internal OOF CV, so cap calibration folds at 2 for speed
+                max_cal_cv = 2 if canon == "stacking_ensemble" else 3
+                cv_cal = min(max_cal_cv, min_cls)
                 if cv_cal >= 2:
                     cal_est = CalibratedClassifierCV(
                         self._estimator_factory(self.config, **factory_kwargs),
@@ -1004,6 +1003,14 @@ class TabularTrainer(BaseTrainer):
                     )
                     cal_est.fit(X_train_t, y_train)
                     estimator = cal_est
+                    calibrated_ok = True
+
+        if not calibrated_ok:
+            estimator.fit(X_train_t, y_train, **fit_kwargs)
+            # Strip transient live-progress callbacks so exported model.joblib stays picklable
+            if hasattr(estimator, "callbacks") and estimator.callbacks:
+                with contextlib.suppress(Exception):
+                    estimator.set_params(callbacks=None)
 
         pipeline = Pipeline([("preprocessor", feat_pipe), ("estimator", estimator)])
 

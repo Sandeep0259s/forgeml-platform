@@ -498,7 +498,9 @@ def run_auto_tournament(
                 evaluation=EvaluationConfig(
                     primary_metric=primary_metric,
                     higher_is_better=higher_is_better,
-                    calibration=req.calibration,
+                    calibration=(
+                        req.calibration if primary_metric in {"brier_score", "log_loss"} else "none"
+                    ),
                     optimize_threshold=req.optimize_threshold,
                     cost_matrix=req.cost_matrix,
                     slice_columns=req.slice_columns,
@@ -621,7 +623,9 @@ def run_auto_tournament(
                 evaluation=EvaluationConfig(
                     primary_metric=primary_metric,
                     higher_is_better=higher_is_better,
-                    calibration=req.calibration,
+                    calibration=(
+                        req.calibration if primary_metric in {"brier_score", "log_loss"} else "none"
+                    ),
                     optimize_threshold=req.optimize_threshold,
                     cost_matrix=req.cost_matrix,
                     slice_columns=req.slice_columns,

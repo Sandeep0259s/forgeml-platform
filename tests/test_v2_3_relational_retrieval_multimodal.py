@@ -233,7 +233,33 @@ def test_generic_two_stage_retrieve_to_rerank_and_api(tmp_path: Path) -> None:
         assert res.n_pairs >= 4
         assert res.recall_ceiling == 1.0  # All 4 matches (incl. Hindi & French!) recalled
         assert "is_match" in pairs_df.columns
+        assert "country" in pairs_df.columns
+        assert "rank_in_group" in pairs_df.columns
         assert out_csv.exists()
+
+    # Regression test (v2.5 Gauntlet #1): identical left & right ID column names must not collide
+    l_same = left_df.rename(columns={"s1_id": "entity_id"})
+    r_same = right_df.rename(columns={"s2_id": "entity_id"})
+    l_same_csv, r_same_csv = tmp_path / "l_same.tsv", tmp_path / "r_same.tsv"
+    l_same.to_csv(l_same_csv, sep="\t", index=False)
+    r_same.to_csv(r_same_csv, sep="\t", index=False)
+    same_df, same_res = build_candidate_pairs(
+        RetrievalConfig(
+            left_path=str(l_same_csv),
+            right_paths=[str(r_same_csv)],
+            left_id_col="entity_id",
+            right_id_col="entity_id",
+            text_fields=[("name", "name"), ("addr", "addr")],
+            block_by="country",
+            retriever="tfidf_char",
+            top_k=3,
+            ground_truth_path=str(g_csv),
+        )
+    )
+    assert same_res.recall_ceiling == 1.0
+    assert {"left_entity_id", "right_entity_id", "country"}.issubset(same_df.columns)
+    assert same_df["left_entity_id"].str.startswith("S1-").all()
+    assert same_df["right_entity_id"].str.startswith("S2-").all()
 
     # Verify REST API /api/retrieval/build-pairs endpoint
     app = create_app(prod_dir=tmp_path / "prod", tracking_uri=f"sqlite:///{tmp_path / 'mlflow.db'}")

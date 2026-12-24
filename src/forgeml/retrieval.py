@@ -213,27 +213,58 @@ def _tfidf_char_retrieve(
     left_texts: list[str],
     right_texts: list[str],
     top_k: int,
+    chunk_size: int = 512,
 ) -> tuple[list[list[tuple[int, float]]], Any, Any]:
-    """Char n-gram (3,5) TF-IDF cosine retriever returning top-K + sparse matrices."""
+    """Fast chunked sparse char n-gram (3,5) TF-IDF cosine retriever returning top-K + matrices."""
     vec = TfidfVectorizer(
         analyzer="char_wb",
         ngram_range=(3, 5),
         min_df=1,
-        max_features=100_000,
+        max_features=120_000,
         dtype=np.float32,
+        sublinear_tf=True,
     )
     safe_r = [t if t.strip() else "_" for t in right_texts]
     safe_l = [t if t.strip() else "_" for t in left_texts]
     M_r = vec.fit_transform(safe_r)
     M_l = vec.transform(safe_l)
-    k = min(top_k, len(right_texts))
-    nn = NearestNeighbors(n_neighbors=k, metric="cosine", algorithm="brute", n_jobs=-1)
-    nn.fit(M_r)
-    dists, inds = nn.kneighbors(M_l)
+    n_left = len(left_texts)
+    n_right = len(right_texts)
+    k = min(top_k, n_right)
     out: list[list[tuple[int, float]]] = []
-    for i in range(len(left_texts)):
-        out.append([(int(inds[i, p]), max(0.0, 1.0 - float(dists[i, p]))) for p in range(k)])
+
+    if n_left == 0 or n_right == 0 or k == 0:
+        return [[] for _ in range(n_left)], M_l, M_r
+
+    M_r_T = M_r.T.tocsc()
+    for start in range(0, n_left, chunk_size):
+        end = min(start + chunk_size, n_left)
+        # TF-IDF rows are L2-normalized -> dot product equals exact cosine similarity
+        sims_block = (M_l[start:end] @ M_r_T).toarray()
+        for row_idx in range(sims_block.shape[0]):
+            scores = sims_block[row_idx]
+            if k < n_right:
+                top_idx = np.argpartition(scores, -k)[-k:]
+                top_idx = top_idx[np.argsort(-scores[top_idx])]
+            else:
+                top_idx = np.argsort(-scores)
+            out.append([(int(j), max(0.0, float(scores[j]))) for j in top_idx])
     return out, M_l, M_r
+
+
+def _acronym(text: str) -> str:
+    return "".join(w[0] for w in text.split() if w)
+
+
+def _acronym_sim(s1: str, s2: str) -> float:
+    a1, a2 = _acronym(s1), _acronym(s2)
+    if not a1 or not a2:
+        return 0.0
+    if a1 == a2:
+        return 1.0
+    if a1 in s2.replace(" ", "") or a2 in s1.replace(" ", ""):
+        return 0.85
+    return _seq_ratio(a1, a2)
 
 
 def _load_ground_truth_map(cfg: RetrievalConfig) -> dict[str, set[str]]:
@@ -259,7 +290,12 @@ def build_candidate_pairs(cfg: RetrievalConfig) -> tuple[pd.DataFrame, Retrieval
     """Run generic Stage-0 blocking & compute pairwise similarity features ready for ForgeML."""
     t0 = time.perf_counter()
     left_df = load_dataframe(cfg.left_path, max_rows=cfg.max_left_rows)
-    right_parts = [load_dataframe(p, max_rows=cfg.max_right_rows) for p in cfg.right_paths]
+    right_parts = []
+    for src_idx, p in enumerate(cfg.right_paths):
+        part = load_dataframe(p, max_rows=cfg.max_right_rows)
+        part = part.copy()
+        part["__forgeml_r_source_idx"] = src_idx
+        right_parts.append(part)
     right_df = (
         pd.concat(right_parts, ignore_index=True)
         .drop_duplicates(subset=[cfg.right_id_col])
@@ -267,22 +303,34 @@ def build_candidate_pairs(cfg: RetrievalConfig) -> tuple[pd.DataFrame, Retrieval
     )
     gt_map = _load_ground_truth_map(cfg)
 
+    # Prevent dict key collision when left & right tables share the same ID column name
+    if cfg.left_id_col == cfg.right_id_col:
+        left_out_col = f"left_{cfg.left_id_col}"
+        right_out_col = f"right_{cfg.right_id_col}"
+    else:
+        left_out_col = cfg.left_id_col
+        right_out_col = cfg.right_id_col
+
     # Partition by block_by column if configured (e.g. country / category)
-    if cfg.block_by and cfg.block_by in left_df.columns and cfg.block_by in right_df.columns:
+    has_block = bool(
+        cfg.block_by and cfg.block_by in left_df.columns and cfg.block_by in right_df.columns
+    )
+    if has_block:
         partitions = [
             (
+                bval,
                 left_df[left_df[cfg.block_by] == bval],
                 right_df[right_df[cfg.block_by] == bval],
             )
             for bval in left_df[cfg.block_by].dropna().unique()
         ]
     else:
-        partitions = [(left_df, right_df)]
+        partitions = [(None, left_df, right_df)]
 
     pair_records: list[dict[str, Any]] = []
     recalled_true = 0
 
-    for l_part, r_part in partitions:
+    for block_val, l_part, r_part in partitions:
         if l_part.empty or r_part.empty:
             continue
         l_part = l_part.reset_index(drop=True)
@@ -330,6 +378,7 @@ def build_candidate_pairs(cfg: RetrievalConfig) -> tuple[pd.DataFrame, Retrieval
 
         l_ids = l_part[cfg.left_id_col].astype(str).tolist()
         r_ids = r_part[cfg.right_id_col].astype(str).tolist()
+        r_srcs = r_part["__forgeml_r_source_idx"].astype(int).tolist()
 
         for i, cand_dict in enumerate(merged_cands):
             lid = l_ids[i]
@@ -339,9 +388,13 @@ def build_candidate_pairs(cfg: RetrievalConfig) -> tuple[pd.DataFrame, Retrieval
                 # Fill exact char TF-IDF cosine across all fields
                 cos_vals: list[float] = []
                 row: dict[str, Any] = {
-                    cfg.left_id_col: lid,
-                    cfg.right_id_col: r_ids[j],
+                    left_out_col: lid,
+                    right_out_col: r_ids[j],
                 }
+                if has_block and cfg.block_by is not None:
+                    row[cfg.block_by] = str(block_val)
+                if len(cfg.right_paths) > 1:
+                    row["right_source_idx"] = r_srcs[j]
                 for f_idx, (lc, _) in enumerate(cfg.text_fields):
                     prefix = f"f{f_idx}_{re.sub(r'[^a-zA-Z0-9]+', '_', lc).strip('_')}"
                     cos_v = ch_scores.get(f"f{f_idx}_cos")
@@ -356,8 +409,10 @@ def build_candidate_pairs(cfg: RetrievalConfig) -> tuple[pd.DataFrame, Retrieval
                     ns1, ns2 = s1.replace(" ", ""), s2.replace(" ", "")
 
                     row[f"{prefix}_char_cos"] = round(cos_v, 5)
+                    row[f"{prefix}_exact_norm"] = int(bool(s1) and s1 == s2)
                     row[f"{prefix}_seq_ratio"] = round(_seq_ratio(s1, s2), 5)
                     row[f"{prefix}_nospace_ratio"] = round(_seq_ratio(ns1, ns2), 5)
+                    row[f"{prefix}_acronym_sim"] = round(_acronym_sim(s1, s2), 5)
                     row[f"{prefix}_tok_jaccard"] = round(_jaccard(t1, t2), 5)
                     row[f"{prefix}_tok_overlap"] = round(_overlap_min(t1, t2), 5)
                     row[f"{prefix}_num_jaccard"] = round(
@@ -378,6 +433,7 @@ def build_candidate_pairs(cfg: RetrievalConfig) -> tuple[pd.DataFrame, Retrieval
                     continue
                 row["max_field_cos"] = round(max(cos_vals), 5) if cos_vals else 0.0
                 row["mean_field_cos"] = round(float(np.mean(cos_vals)), 5) if cos_vals else 0.0
+                row["min_field_cos"] = round(min(cos_vals), 5) if cos_vals else 0.0
                 if gt_map:
                     row["is_match"] = int(r_ids[j] in true_set)
                 pair_records.append(row)
@@ -387,12 +443,20 @@ def build_candidate_pairs(cfg: RetrievalConfig) -> tuple[pd.DataFrame, Retrieval
 
     pairs_df = pd.DataFrame(pair_records)
     if not pairs_df.empty:
-        grp = pairs_df.groupby(cfg.left_id_col)
+        grp = pairs_df.groupby(left_out_col)
         pairs_df["max_cos_in_group"] = grp["max_field_cos"].transform("max")
+        pairs_df["mean_cos_in_group"] = grp["mean_field_cos"].transform("max")
         pairs_df["gap_to_best_in_group"] = (
             pairs_df["max_cos_in_group"] - pairs_df["max_field_cos"]
         ).round(5)
-        pairs_df["cand_count_in_group"] = grp[cfg.right_id_col].transform("count")
+        pairs_df["gap_to_best_mean_in_group"] = (
+            pairs_df["mean_cos_in_group"] - pairs_df["mean_field_cos"]
+        ).round(5)
+        pairs_df["ratio_to_best_in_group"] = (
+            pairs_df["max_field_cos"] / pairs_df["max_cos_in_group"].clip(lower=1e-5)
+        ).round(5)
+        pairs_df["rank_in_group"] = grp["mean_field_cos"].rank(ascending=False, method="min")
+        pairs_df["cand_count_in_group"] = grp[right_out_col].transform("count")
 
     if cfg.output_path:
         out_p = Path(cfg.output_path)
@@ -409,7 +473,9 @@ def build_candidate_pairs(cfg: RetrievalConfig) -> tuple[pd.DataFrame, Retrieval
     )
     recall_ceil = round(recalled_true / total_true, 5) if gt_map and total_true > 0 else None
 
-    excluded = {cfg.left_id_col, cfg.right_id_col, "is_match"}
+    excluded = {left_out_col, right_out_col, "is_match"}
+    if has_block and cfg.block_by is not None:
+        excluded.add(cfg.block_by)
     feat_cols = [c for c in pairs_df.columns if c not in excluded]
     summary = RetrievalResult(
         n_left=len(left_df),
