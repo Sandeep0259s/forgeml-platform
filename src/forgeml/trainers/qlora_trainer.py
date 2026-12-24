@@ -257,6 +257,13 @@ class QLoRATrainer(BaseTrainer):
                 bnb_4bit_compute_dtype=compute_dtype,
             )
 
+        tracker = get_active_progress()
+        if tracker is not None:
+            tracker.log(
+                f"[Stage 2] Loading base model '{self.spec.base_model}' "
+                f"(4bit={quant_config is not None}, device={device})..."
+            )
+
         tokenizer = AutoTokenizer.from_pretrained(self.spec.base_model)
         if tokenizer.pad_token is None:
             tokenizer.pad_token = tokenizer.eos_token
@@ -270,6 +277,11 @@ class QLoRATrainer(BaseTrainer):
             model_kwargs["device_map"] = "auto"
 
         model = AutoModelForCausalLM.from_pretrained(self.spec.base_model, **model_kwargs)
+        if tracker is not None:
+            tracker.log(
+                f"[Stage 2] Loaded '{self.spec.base_model}'; "
+                f"configuring LoRA (r={self.spec.lora_r})..."
+            )
         if quant_config is not None:
             model = prepare_model_for_kbit_training(
                 model, use_gradient_checkpointing=self.spec.gradient_checkpointing
@@ -295,6 +307,7 @@ class QLoRATrainer(BaseTrainer):
         work_dir.mkdir(parents=True, exist_ok=True)
 
         sft_cfg_sig = inspect.signature(SFTConfig.__init__)
+        sft_params = sft_cfg_sig.parameters
         sft_kwargs: dict[str, Any] = {
             "output_dir": str(work_dir),
             "per_device_train_batch_size": self.spec.per_device_train_batch_size,
@@ -302,7 +315,6 @@ class QLoRATrainer(BaseTrainer):
             "gradient_accumulation_steps": self.spec.gradient_accumulation_steps,
             "learning_rate": self.spec.learning_rate,
             "num_train_epochs": self.spec.num_train_epochs,
-            "warmup_ratio": self.spec.warmup_ratio,
             "logging_steps": self.spec.logging_steps,
             "gradient_checkpointing": self.spec.gradient_checkpointing,
             "bf16": use_bf16,
@@ -311,18 +323,24 @@ class QLoRATrainer(BaseTrainer):
             "report_to": "none",
             "save_strategy": "no",
         }
+        if "warmup_ratio" in sft_params:
+            sft_kwargs["warmup_ratio"] = self.spec.warmup_ratio
+        elif "warmup_steps" in sft_params:
+            sft_kwargs["warmup_steps"] = self.spec.warmup_ratio
         if eval_ds is not None:
-            if "eval_strategy" in sft_cfg_sig.parameters:
+            if "eval_strategy" in sft_params:
                 sft_kwargs["eval_strategy"] = "epoch"
-            elif "evaluation_strategy" in sft_cfg_sig.parameters:
+            elif "evaluation_strategy" in sft_params:
                 sft_kwargs["evaluation_strategy"] = "epoch"
-        if "max_length" in sft_cfg_sig.parameters:
+        if "max_length" in sft_params:
             sft_kwargs["max_length"] = self.spec.max_seq_length
-        elif "max_seq_length" in sft_cfg_sig.parameters:
+        elif "max_seq_length" in sft_params:
             sft_kwargs["max_seq_length"] = self.spec.max_seq_length
-        if "dataset_text_field" in sft_cfg_sig.parameters:
+        if "dataset_text_field" in sft_params:
             sft_kwargs["dataset_text_field"] = "text"
 
+        # Filter defensively in case newer/older TRL drops a legacy key
+        sft_kwargs = {k: v for k, v in sft_kwargs.items() if k in sft_params}
         sft_config = SFTConfig(**sft_kwargs)
 
         trainer_sig = inspect.signature(SFTTrainer.__init__)
@@ -338,7 +356,6 @@ class QLoRATrainer(BaseTrainer):
         elif "tokenizer" in trainer_sig.parameters:
             trainer_kwargs["tokenizer"] = tokenizer
 
-        tracker = get_active_progress()
         if tracker is not None:
 
             class _QLoRALiveCallback(TrainerCallback):

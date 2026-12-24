@@ -26,5 +26,9 @@ Source PDF: `/mnt/c/Users/golug/Downloads/ForgeML Detailed Project Report (DPR).
 
 ## Post-v1 Roadmap
 
-- **v2:** Vision classification (`timm_vision` + Grad-CAM), multi-adapter model tournaments (`lightgbm_clf`, CatBoost), React/Next.js Control Plane, live LLM runtime + Project #2 Gateway integration, Optuna HPO, and drift-triggered Continuous Training (CT).
-- **v3:** Image generation adapters (`diffusion_lora` via `diffusers` + `peft`) with image-caption datasets, visual eval grids, and gallery-driven `viz_manifest.json`.
+- **v2 — Auto-Tournament & Control Plane Expansion:**
+  - **Auto-Benchmark / Model Tournament (`forgeml tournament` + UI mode):** Given a dataset and task type, automatically run all compatible adapters (`xgboost_clf`, `lightgbm_clf`, `catboost_clf`, `random_forest`, `logistic_reg`/MLP for tabular; multi-rank/base-model sweeps for LLM) across hyperparameter presets / Optuna trials under a strict **fair-evaluation guardrail** (one locked untouched held-out test set + identical K-Fold / Repeated Stratified or Group K-Fold CV splits across all candidates to avoid split-shopping bias), stream a live **Leaderboard** over SSE, and promote the single best model through Stage 3's gatekeeper.
+  - **Vision Classification (`timm_vision` + Grad-CAM):** ConvNeXt / ResNet / Swin transfer learning + Grad-CAM overlays wired into `PredictionEnvelope.heatmap_uri`.
+  - **Live LLM Runtime & Project #2 Gateway:** Automated LoRA merge + GGUF conversion via `llama.cpp` connected to the LLM Gateway & Proxy.
+  - **Drift Detection & Continuous Training (CT):** Monitor live `/predict/<model_id>` distributions against `schema.json` and trigger retraining flows automatically.
+- **v3 — Generative Vision:** Image generation adapters (`diffusion_lora` via `diffusers` + `peft`) with image-caption datasets, visual eval grids, and gallery-driven `viz_manifest.json`.
