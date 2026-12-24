@@ -1,8 +1,15 @@
-"""Candidate vs. baseline promotion gatekeeper (expanded in Iteration 4)."""
+"""Candidate vs. baseline promotion gatekeeper with prod/<model_id> lookup (Iteration 4)."""
 
 from __future__ import annotations
 
-from pydantic import BaseModel
+import json
+from pathlib import Path
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+from forgeml.config import RunConfig
+from forgeml.evaluation.evaluator import EvaluationReport
 
 
 class GateDecision(BaseModel):
@@ -12,8 +19,23 @@ class GateDecision(BaseModel):
     metric: str
     candidate_score: float
     baseline_score: float | None
+    baseline_run_id: str | None = None
     delta: float
+    higher_is_better: bool = True
+    min_improvement: float = 0.0
+    metric_deltas: dict[str, dict[str, float | None]] = Field(default_factory=dict)
     reason: str
+
+
+def load_baseline_summary(
+    prod_dir: str | Path,
+    model_id: str,
+) -> dict[str, Any] | None:
+    """Load the currently promoted baseline eval_summary.json for model_id, if present."""
+    summary_path = Path(prod_dir) / model_id / "eval_summary.json"
+    if not summary_path.exists():
+        return None
+    return json.loads(summary_path.read_text(encoding="utf-8"))
 
 
 def evaluate_gate(
@@ -23,6 +45,8 @@ def evaluate_gate(
     baseline_score: float | None,
     min_improvement: float = 0.0,
     higher_is_better: bool = True,
+    baseline_run_id: str | None = None,
+    metric_deltas: dict[str, dict[str, float | None]] | None = None,
 ) -> GateDecision:
     """Decide whether a candidate model improves sufficiently over the baseline."""
     if baseline_score is None:
@@ -31,7 +55,11 @@ def evaluate_gate(
             metric=metric,
             candidate_score=candidate_score,
             baseline_score=None,
+            baseline_run_id=None,
             delta=0.0,
+            higher_is_better=higher_is_better,
+            min_improvement=min_improvement,
+            metric_deltas=metric_deltas or {},
             reason="No existing baseline; candidate accepted as initial baseline.",
         )
 
@@ -49,6 +77,73 @@ def evaluate_gate(
         metric=metric,
         candidate_score=candidate_score,
         baseline_score=baseline_score,
-        delta=delta,
+        baseline_run_id=baseline_run_id,
+        delta=round(delta, 6),
+        higher_is_better=higher_is_better,
+        min_improvement=min_improvement,
+        metric_deltas=metric_deltas or {},
         reason=reason,
     )
+
+
+def run_promotion_gate(
+    *,
+    config: RunConfig,
+    candidate_report: EvaluationReport,
+    prod_dir: str | Path | None = None,
+    output_dir: str | Path | None = None,
+) -> GateDecision:
+    """Compare candidate EvaluationReport against prod/<model_id> baseline and save eval_diff."""
+    effective_prod = Path(prod_dir) if prod_dir is not None else Path(config.export.prod_dir)
+    baseline = load_baseline_summary(effective_prod, config.model_id)
+
+    baseline_score: float | None = None
+    baseline_run_id: str | None = None
+    metric_deltas: dict[str, dict[str, float | None]] = {}
+
+    if baseline is not None:
+        baseline_run_id = baseline.get("run_id")
+        base_metrics = baseline.get("metrics") or {}
+        metric_name = candidate_report.primary_metric
+        if baseline.get("primary_metric") == metric_name and "primary_score" in baseline:
+            baseline_score = float(baseline["primary_score"])
+        elif metric_name in base_metrics:
+            baseline_score = float(base_metrics[metric_name])
+
+        all_metric_keys = sorted(set(candidate_report.metrics.keys()) | set(base_metrics.keys()))
+        for key in all_metric_keys:
+            cand_val = candidate_report.metrics.get(key)
+            base_val = float(base_metrics[key]) if key in base_metrics else None
+            diff_val = (
+                round(cand_val - base_val, 6)
+                if cand_val is not None and base_val is not None
+                else None
+            )
+            metric_deltas[key] = {
+                "candidate": cand_val,
+                "baseline": base_val,
+                "raw_diff": diff_val,
+            }
+    else:
+        for key, cand_val in candidate_report.metrics.items():
+            metric_deltas[key] = {"candidate": cand_val, "baseline": None, "raw_diff": None}
+
+    decision = evaluate_gate(
+        metric=candidate_report.primary_metric,
+        candidate_score=candidate_report.primary_score,
+        baseline_score=baseline_score,
+        min_improvement=config.evaluation.min_improvement,
+        higher_is_better=config.evaluation.higher_is_better,
+        baseline_run_id=baseline_run_id,
+        metric_deltas=metric_deltas,
+    )
+
+    if output_dir is not None:
+        out_path = Path(output_dir)
+        out_path.mkdir(parents=True, exist_ok=True)
+        (out_path / "eval_diff.json").write_text(
+            decision.model_dump_json(indent=2),
+            encoding="utf-8",
+        )
+
+    return decision

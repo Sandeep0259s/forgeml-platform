@@ -33,6 +33,40 @@ def list_adapters_cmd() -> None:
         typer.echo(name)
 
 
+@app.command("inspect-prod")
+def inspect_prod(
+    model_id: Annotated[
+        str | None,
+        typer.Argument(help="Optional logical model_id to inspect in prod/."),
+    ] = None,
+    prod_dir: Annotated[
+        Path,
+        typer.Option("--prod-dir", help="Production bundles root directory."),
+    ] = Path("prod"),
+) -> None:
+    """Inspect promoted production model bundles under prod/."""
+    import json
+
+    if model_id:
+        manifest_path = prod_dir / model_id / "bundle_manifest.json"
+        if not manifest_path.exists():
+            typer.echo(f"No promoted model found for '{model_id}' in {prod_dir}.")
+            raise typer.Exit(code=1)
+        typer.echo(manifest_path.read_text(encoding="utf-8"))
+        return
+
+    registry_path = prod_dir / "registry.json"
+    if not registry_path.exists():
+        typer.echo(f"No promoted models in {prod_dir}.")
+        return
+    registry = json.loads(registry_path.read_text(encoding="utf-8"))
+    for mid, entry in sorted(registry.items()):
+        typer.echo(
+            f"{mid}: run_id={entry['run_id']} adapter={entry['adapter']} "
+            f"{entry['primary_metric']}={entry['primary_score']:.4f}"
+        )
+
+
 @app.command("validate-config")
 def validate_config(
     config: Annotated[
@@ -122,6 +156,7 @@ def run(
     typer.echo(
         f"Run finished: status={result['status']} "
         f"model_id={result['model_id']} "
+        f"promoted={result['promoted']} "
         f"mlflow_run_id={result['mlflow_run_id']} "
         f"tracking_uri={result['tracking_uri']}"
     )
@@ -220,6 +255,24 @@ def wizard(
         output_dir=output_dir,
         non_interactive=yes,
     )
+
+
+@app.command()
+def serve(
+    prod_dir: Annotated[
+        Path,
+        typer.Option("--prod-dir", help="Production bundles directory to serve."),
+    ] = Path("prod"),
+    host: Annotated[str, typer.Option("--host", help="Bind host.")] = "127.0.0.1",
+    port: Annotated[int, typer.Option("--port", help="Bind port.")] = 8000,
+) -> None:
+    """Launch the FastAPI serving server for promoted models under prod/."""
+    import uvicorn
+
+    from forgeml.serving.app import create_app
+
+    api = create_app(prod_dir=prod_dir)
+    uvicorn.run(api, host=host, port=port)
 
 
 if __name__ == "__main__":

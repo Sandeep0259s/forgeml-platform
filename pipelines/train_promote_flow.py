@@ -1,4 +1,4 @@
-"""Prefect DAG wiring Stages 1 -> 4 (Stage 1 validation + Stage 2 adapters + MLflow logging)."""
+"""Prefect DAG wiring Stages 1 -> 4 (Validate, Train, Eval/Gate, Bundle/Promote + MLflow)."""
 
 from __future__ import annotations
 
@@ -13,6 +13,9 @@ from prefect import flow, task
 
 from forgeml.config import RunConfig
 from forgeml.data.validate import DataValidationError, validate_and_prepare_splits
+from forgeml.evaluation.evaluator import EvaluationReport, evaluate_candidate
+from forgeml.evaluation.gate import GateDecision, run_promotion_gate
+from forgeml.export.bundle import package_and_promote
 from forgeml.trainers.base import load_data_bundle
 from forgeml.trainers.registry import create_trainer
 
@@ -102,8 +105,14 @@ def train_stage(
 
 
 @task(name="stage-3-evaluate-and-gate")
-def evaluate_and_gate_stage(config: RunConfig, trained: dict[str, Any]) -> dict[str, Any]:
-    """Stage 3: Evaluate candidate metrics and apply baseline promotion gate."""
+def evaluate_and_gate_stage(
+    config: RunConfig,
+    validated: dict[str, Any],
+    trained: dict[str, Any],
+    eval_root: str | Path = "artifacts/eval",
+    prod_root: str | Path | None = None,
+) -> dict[str, Any]:
+    """Stage 3: Evaluate candidate metrics/plots and apply baseline promotion gate."""
     if config.dry_run:
         return {
             "stage": "evaluate_and_gate",
@@ -112,12 +121,51 @@ def evaluate_and_gate_stage(config: RunConfig, trained: dict[str, Any]) -> dict[
             "gate_passed": True,
             "adapter": trained["adapter"],
         }
-    raise NotImplementedError("Live Stage 3 evaluation gate is scheduled for Iteration 4.")
+
+    bundle = load_data_bundle(
+        validated["processed_paths"],
+        dataset_hash=validated.get("dataset_hash", ""),
+    )
+    eval_dir = Path(eval_root) / config.model_id / config.run_id
+    report = evaluate_candidate(
+        config=config,
+        data_bundle=bundle,
+        stage_2_output=trained,
+        output_dir=eval_dir,
+    )
+    decision = run_promotion_gate(
+        config=config,
+        candidate_report=report,
+        prod_dir=prod_root,
+        output_dir=eval_dir,
+    )
+    return {
+        "stage": "evaluate_and_gate",
+        "status": "ok" if decision.passed else "rejected",
+        "primary_metric": report.primary_metric,
+        "primary_score": report.primary_score,
+        "baseline_score": decision.baseline_score,
+        "delta": decision.delta,
+        "gate_passed": decision.passed,
+        "reason": decision.reason,
+        "eval_dir": str(eval_dir),
+        "eval_report": report.model_dump(mode="json"),
+        "gate_decision": decision.model_dump(mode="json"),
+        "adapter": trained["adapter"],
+    }
 
 
 @task(name="stage-4-bundle-and-promote")
-def bundle_and_promote_stage(config: RunConfig, gated: dict[str, Any]) -> dict[str, Any]:
-    """Stage 4: Export self-contained bundle (schema, preprocessor, viz_manifest) & promote."""
+def bundle_and_promote_stage(
+    config: RunConfig,
+    validated: dict[str, Any],
+    trained: dict[str, Any],
+    gated: dict[str, Any],
+    git_commit: str = "uncommitted",
+    bundle_root: str | Path | None = None,
+    prod_root: str | Path | None = None,
+) -> dict[str, Any]:
+    """Stage 4: Export self-contained bundle (schema, viz_manifest, ONNX/GGUF) & promote."""
     if config.dry_run:
         return {
             "stage": "bundle_and_promote",
@@ -126,7 +174,35 @@ def bundle_and_promote_stage(config: RunConfig, gated: dict[str, Any]) -> dict[s
             "promoted": False,
             "gate_passed": gated["gate_passed"],
         }
-    raise NotImplementedError("Live Stage 4 bundling & promotion is scheduled for Iteration 4.")
+
+    data_bundle = load_data_bundle(
+        validated["processed_paths"],
+        dataset_hash=validated.get("dataset_hash", ""),
+    )
+    eval_report = EvaluationReport.model_validate(gated["eval_report"])
+    gate_decision = GateDecision.model_validate(gated["gate_decision"])
+
+    result = package_and_promote(
+        config=config,
+        data_bundle=data_bundle,
+        stage_2_output=trained,
+        eval_report=eval_report,
+        gate_decision=gate_decision,
+        git_commit=git_commit,
+        bundle_root=bundle_root,
+        prod_root=prod_root,
+    )
+    return {
+        "stage": "bundle_and_promote",
+        "status": "promoted" if result.promoted else "archived_rejected",
+        "export_format": result.export_format,
+        "bundle_dir": result.bundle_dir,
+        "prod_dir": result.prod_dir,
+        "promoted": result.promoted,
+        "gate_passed": result.gate_passed,
+        "export_notes": result.export_notes,
+        "exported_artifacts": result.exported_artifacts,
+    }
 
 
 def _log_stage2_to_mlflow(stage_2: dict[str, Any]) -> None:
@@ -160,17 +236,55 @@ def _log_stage2_to_mlflow(stage_2: dict[str, Any]) -> None:
         mlflow.log_artifacts(artifact_dir, artifact_path="model")
 
 
+def _log_stage3_to_mlflow(stage_3: dict[str, Any]) -> None:
+    if stage_3.get("status") == "dry_run_ok":
+        return
+    mlflow.log_metrics(
+        {
+            "primary_score": float(stage_3["primary_score"]),
+            "gate_delta": float(stage_3["delta"]),
+            "gate_passed": 1.0 if stage_3["gate_passed"] else 0.0,
+        }
+    )
+    if stage_3.get("baseline_score") is not None:
+        mlflow.log_metric("baseline_score", float(stage_3["baseline_score"]))
+    mlflow.set_tag("forgeml.gate_passed", str(stage_3["gate_passed"]))
+    mlflow.set_tag("forgeml.gate_reason", str(stage_3.get("reason", "")))
+
+    eval_dir = stage_3.get("eval_dir")
+    if eval_dir and Path(eval_dir).exists():
+        mlflow.log_artifacts(eval_dir, artifact_path="evaluation")
+
+
+def _log_stage4_to_mlflow(stage_4: dict[str, Any]) -> None:
+    if stage_4.get("status") == "dry_run_ok":
+        return
+    mlflow.set_tag("forgeml.promoted", str(stage_4["promoted"]))
+    if stage_4.get("prod_dir"):
+        mlflow.set_tag("forgeml.prod_dir", str(stage_4["prod_dir"]))
+    bundle_dir = stage_4.get("bundle_dir")
+    if bundle_dir and Path(bundle_dir).exists():
+        for fname in ("bundle_manifest.json", "schema.json", "viz_manifest.json"):
+            fpath = Path(bundle_dir) / fname
+            if fpath.exists():
+                mlflow.log_artifact(str(fpath), artifact_path="bundle")
+
+
 @flow(name="forgeml-train-promote")
 def train_promote_flow(
     config: RunConfig,
     processed_root: str | Path = "data/processed",
     artifact_root: str | Path = "artifacts/models",
+    eval_root: str | Path = "artifacts/eval",
+    bundle_root: str | Path | None = None,
+    prod_root: str | Path | None = None,
     stop_after_stage: int = 4,
     trainer_kwargs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Execute ForgeML stages 1 -> stop_after_stage and log lineage & metrics to MLflow."""
     mlflow.set_tracking_uri(config.mlflow.tracking_uri)
     mlflow.set_experiment(config.mlflow.experiment_name)
+    git_commit = _current_git_commit()
 
     with mlflow.start_run(run_name=config.run_id) as active_run:
         params: dict[str, Any] = {
@@ -183,7 +297,7 @@ def train_promote_flow(
             "split_strategy": config.dataset.split_strategy,
             "primary_metric": config.evaluation.primary_metric,
             "export_format": config.export.format,
-            "git_commit": _current_git_commit(),
+            "git_commit": git_commit,
         }
         for hp_key, hp_val in config.hyperparameters.items():
             params[f"hp.{hp_key}"] = str(hp_val)
@@ -225,21 +339,41 @@ def train_promote_flow(
             stage_2 = {}
 
         if stop_after_stage >= 3:
-            stage_3 = evaluate_and_gate_stage(config, stage_2)
+            stage_3 = evaluate_and_gate_stage(
+                config,
+                stage_1,
+                stage_2,
+                eval_root=eval_root,
+                prod_root=prod_root,
+            )
             stages.append(stage_3)
+            _log_stage3_to_mlflow(stage_3)
         else:
             stage_3 = {}
 
         if stop_after_stage >= 4:
-            stage_4 = bundle_and_promote_stage(config, stage_3)
+            stage_4 = bundle_and_promote_stage(
+                config,
+                stage_1,
+                stage_2,
+                stage_3,
+                git_commit=git_commit,
+                bundle_root=bundle_root,
+                prod_root=prod_root,
+            )
             stages.append(stage_4)
+            _log_stage4_to_mlflow(stage_4)
+        else:
+            stage_4 = {}
 
         if config.dry_run:
             mlflow.log_metric("dry_run_stages_completed", float(len(stages)))
+            status = "dry_run_completed"
+        elif len(stages) == 4:
+            status = "promoted" if stage_4.get("promoted") else "rejected_by_gate"
+        else:
+            status = f"completed_stage_{len(stages)}"
 
-        status = "dry_run_completed" if config.dry_run else f"completed_stage_{len(stages)}"
-        if not config.dry_run and len(stages) == 4:
-            status = "completed"
         mlflow.set_tag("forgeml.status", status)
 
         return {
@@ -248,5 +382,7 @@ def train_promote_flow(
             "model_id": config.model_id,
             "mlflow_run_id": active_run.info.run_id,
             "tracking_uri": config.mlflow.tracking_uri,
+            "gate_passed": stage_3.get("gate_passed"),
+            "promoted": stage_4.get("promoted", False),
             "stages": stages,
         }
