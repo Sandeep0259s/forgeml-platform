@@ -116,9 +116,18 @@ class TabularAutoencoderDetector(BaseEstimator):
                     )
             self._use_torch = True
         except Exception:
-            # Pure numpy PCA reconstruction fallback when torch isn't installed
-            k = max(1, min(self.latent_dim, n_features - 1, n_samples - 1))
-            _, _, vt = np.linalg.svd(Xn, full_matrices=False)
+            # Robust PCA reconstruction fallback when torch isn't installed:
+            # Trim extreme points by median/MAD distance so outliers cannot hijack PCs.
+            med = np.median(Xn, axis=0)
+            mad = np.median(np.abs(Xn - med), axis=0)
+            mad = np.where(mad > 1e-6, mad, 1.0)
+            dist = np.linalg.norm((Xn - med) / mad, axis=1)
+            keep_n = max(4, int(len(Xn) * max(0.5, 1.0 - max(self.contamination, 0.1))))
+            inliers = Xn[np.argsort(dist)[:keep_n]]
+            self.fallback_med_ = med.astype(np.float32)
+            self.fallback_mad_ = mad.astype(np.float32)
+            k = max(1, min(self.latent_dim, max(1, n_features // 2), n_features - 1, keep_n - 1))
+            _, _, vt = np.linalg.svd(inliers - med, full_matrices=False)
             self.components_ = vt[:k].astype(np.float32)
 
         train_err = self.anomaly_score(arr)
@@ -135,13 +144,19 @@ class TabularAutoencoderDetector(BaseEstimator):
                 if idx < len(self.weights_) - 1:
                     h = np.maximum(h, 0.0)
             return h
-        return (Xn @ self.components_.T) @ self.components_
+        centered = Xn - self.fallback_med_
+        return self.fallback_med_ + (centered @ self.components_.T) @ self.components_
 
     def anomaly_score(self, X: Any) -> np.ndarray:
         arr = np.asarray(X, dtype=np.float32)
         Xn = (arr - self.mean_) / self.std_
         recon = self._forward_numpy(Xn)
-        return np.mean((Xn - recon) ** 2, axis=1).astype(float)
+        mse = np.mean((Xn - recon) ** 2, axis=1).astype(float)
+        if not self._use_torch:
+            # Include robust radial distance so far outliers along a PC are still flagged
+            radial = np.mean(((Xn - self.fallback_med_) / self.fallback_mad_) ** 2, axis=1)
+            return (mse + 0.1 * radial).astype(float)
+        return mse
 
     def predict(self, X: Any) -> np.ndarray:
         scores = self.anomaly_score(X)
