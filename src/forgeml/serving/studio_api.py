@@ -14,6 +14,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from mlflow.tracking import MlflowClient
 from pydantic import BaseModel, Field
 
+from forgeml.cloud import pull_bundle_from_remote, sync_bundle_to_remote
 from forgeml.config import (
     AdapterName,
     CleaningConfig,
@@ -24,7 +25,9 @@ from forgeml.config import (
     HardwareConfig,
     MLflowConfig,
     TaskType,
+    load_config,
 )
+from forgeml.monitoring.drift import compute_drift_report
 from forgeml.progress import (
     RunProgressRegistry,
     reset_active_progress,
@@ -127,6 +130,19 @@ def _preprocessing_verdict(profile: Any, target_column: str | None) -> dict[str,
     }
 
 
+class RetrainTriggerRequest(BaseModel):
+    dataset_path: str | None = None
+    config_path: str | None = None
+    force: bool = False
+    min_samples: int = 10
+
+
+class CloudSyncRequest(BaseModel):
+    direction: str = Field(..., pattern="^(push|pull)$")
+    model_id: str = Field(..., min_length=1)
+    remote_uri: str = Field(..., min_length=1)
+
+
 def create_studio_router(
     *,
     prod_dir: Path,
@@ -135,14 +151,21 @@ def create_studio_router(
     bundles_dir: Path = Path("artifacts/bundles"),
     eval_dir: Path = Path("artifacts/eval"),
     runs_config_dir: Path = Path("configs/runs"),
+    monitoring_dir: Path | None = None,
 ) -> APIRouter:
-    """Create API router for Studio Wizard, MLflow Explorer, and Prod Registry."""
+    """Create API router for Studio Wizard, MLflow Explorer, Drift Ops, and Prod Registry."""
     router = APIRouter(prefix="/api", tags=["studio"])
     store = ModelBundleStore(prod_dir)
+    is_default_prod = prod_dir.resolve() == Path("prod").resolve()
     hist_path = (
         eval_dir.parent / "jobs_history.json"
-        if prod_dir.resolve() == Path("prod").resolve()
+        if is_default_prod
         else prod_dir.parent / "jobs_history.json"
+    )
+    resolved_monitoring = (
+        monitoring_dir
+        if monitoring_dir is not None
+        else (eval_dir.parent / "monitoring" if is_default_prod else prod_dir.parent / "monitoring")
     )
     job_registry = RunProgressRegistry(history_path=hist_path)
 
@@ -600,6 +623,138 @@ def create_studio_router(
         if not plot_path.exists():
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Plot not found.")
         return FileResponse(plot_path)
+
+    @router.get("/monitoring/{model_id}/drift")
+    def api_model_drift(
+        model_id: str,
+        window_size: int = 1000,
+        min_samples: int = 10,
+        psi_warn: float = 0.10,
+        psi_alert: float = 0.25,
+    ) -> dict[str, Any]:
+        store.get(model_id)
+        report = compute_drift_report(
+            prod_dir=prod_dir,
+            monitoring_dir=resolved_monitoring,
+            model_id=model_id,
+            window_size=window_size,
+            min_samples=min_samples,
+            psi_warn=psi_warn,
+            psi_alert=psi_alert,
+        )
+        return report.model_dump(mode="json")
+
+    @router.post("/monitoring/{model_id}/trigger-retrain")
+    def api_trigger_retrain(model_id: str, req: RetrainTriggerRequest) -> dict[str, Any]:
+        """Automated CT Retraining trigger when drift is detected (or forced on demand)."""
+        from pipelines.train_promote_flow import train_promote_flow
+
+        loaded = store.get(model_id)
+        drift = compute_drift_report(
+            prod_dir=prod_dir,
+            monitoring_dir=resolved_monitoring,
+            model_id=model_id,
+            min_samples=req.min_samples,
+        )
+        if not req.force and not drift.retrain_recommended:
+            return {
+                "triggered": False,
+                "reason": (
+                    "Model drift is within healthy bounds; pass force=true to retrain anyway."
+                ),
+                "drift": drift.model_dump(mode="json"),
+            }
+
+        cfg_path: Path | None = Path(req.config_path) if req.config_path else None
+        if cfg_path is None:
+            run_id_prev = str(loaded.manifest.get("run_id", ""))
+            candidate_yaml = runs_config_dir / f"{run_id_prev}.yaml"
+            if candidate_yaml.exists():
+                cfg_path = candidate_yaml
+            else:
+                matches = sorted(runs_config_dir.glob(f"*{model_id}*.yaml"))
+                if matches:
+                    cfg_path = matches[-1]
+        if cfg_path is None or not cfg_path.exists():
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=(
+                    f"No compiled run YAML found for '{model_id}'. "
+                    "Provide 'config_path' to trigger automated CT retraining."
+                ),
+            )
+
+        import time as _time
+
+        base_cfg = load_config(cfg_path)
+        ct_run_id = f"{base_cfg.model_id}_ct_{int(_time.time())}"
+        ds_update = {"path": req.dataset_path} if req.dataset_path else {}
+        retrain_cfg = base_cfg.model_copy(
+            update={
+                "run_id": ct_run_id,
+                "dataset": base_cfg.dataset.model_copy(update=ds_update)
+                if ds_update
+                else base_cfg.dataset,
+                "mlflow": base_cfg.mlflow.model_copy(update={"tracking_uri": tracking_uri}),
+            }
+        )
+
+        tracker = job_registry.create(
+            run_id=ct_run_id,
+            model_id=model_id,
+            adapter=retrain_cfg.adapter,
+        )
+        tracker.log(
+            f"CT Retrain triggered (drift_status={drift.status}, force={req.force}) "
+            f"using config {cfg_path.name}."
+        )
+
+        def _ct_worker() -> None:
+            token = set_active_progress(tracker)
+            try:
+                res = train_promote_flow(
+                    retrain_cfg,
+                    bundle_root=bundles_dir,
+                    prod_root=prod_dir,
+                    eval_root=eval_dir,
+                )
+                tracker.complete(res)
+            except Exception as exc:
+                if tracker.status != "failed":
+                    tracker.fail(str(exc))
+            finally:
+                reset_active_progress(token)
+
+        threading.Thread(
+            target=_ct_worker, name=f"forgeml-ct-{tracker.job_id}", daemon=True
+        ).start()
+        return {
+            "triggered": True,
+            "job_id": tracker.job_id,
+            "run_id": ct_run_id,
+            "model_id": model_id,
+            "drift": drift.model_dump(mode="json"),
+        }
+
+    @router.post("/cloud/sync-bundle")
+    def api_cloud_sync_bundle(req: CloudSyncRequest) -> dict[str, Any]:
+        """Push or pull a promoted prod/<model_id>/ bundle to/from S3/GCS/MinIO or mirror."""
+        try:
+            if req.direction == "push":
+                return sync_bundle_to_remote(
+                    local_prod_dir=prod_dir,
+                    model_id=req.model_id,
+                    remote_uri=req.remote_uri,
+                )
+            return pull_bundle_from_remote(
+                remote_uri=req.remote_uri,
+                model_id=req.model_id,
+                local_prod_dir=prod_dir,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
     @router.get("/registry")
     def api_registry() -> dict[str, Any]:

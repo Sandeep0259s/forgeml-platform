@@ -891,6 +891,16 @@
               </div>
             </div>
             <div>
+              <label class="field-label">Optuna HPO &amp; Stacking Ensemble (v2.4)</label>
+              <div style="display:flex; gap:8px; align-items:center;">
+                <input type="number" id="trn-hpo-trials" min="0" max="50" value="0" title="Optuna Bayesian HPO trials per finalist" style="width:92px;" placeholder="HPO" />
+                <label style="display:flex; align-items:center; gap:5px; font-size:12px; cursor:pointer;">
+                  <input type="checkbox" id="trn-enable-stacking" /> OOF Stacking
+                </label>
+                <input type="number" id="trn-max-p99" min="1" step="1" placeholder="p99 ms" title="Optional p99 latency SLA gate (ms)" style="width:88px;" />
+              </div>
+            </div>
+            <div>
               <label class="field-label">Time Budget (min) &amp; Promotion</label>
               <div style="display:flex; gap:10px; align-items:center;">
                 <input type="number" id="trn-max-min" value="10" min="0.5" max="120" step="0.5" style="width:90px;" />
@@ -1858,6 +1868,9 @@ async function launchTournament() {
       calibration: document.getElementById('trn-calibration')?.value || 'none',
       optimize_threshold: !!document.getElementById('trn-opt-thr')?.checked,
       slice_columns: (document.getElementById('trn-slice-cols')?.value || '').split(',').map(s => s.trim()).filter(Boolean),
+      hpo_trials: parseInt(document.getElementById('trn-hpo-trials')?.value || '0', 10) || 0,
+      enable_stacking: !!document.getElementById('trn-enable-stacking')?.checked,
+      max_p99_latency_ms: (document.getElementById('trn-max-p99')?.value || '').trim() ? parseFloat(document.getElementById('trn-max-p99').value) : null,
       max_minutes: parseFloat(document.getElementById('trn-max-min').value),
       promote_winner: document.getElementById('trn-promote').checked,
     };
@@ -2242,7 +2255,7 @@ async function loadRegistry() {
         <td class="mono">${esc(m.primary_metric)}</td>
         <td class="mono"><strong>${fmtNum(m.primary_score)}</strong></td>
         <td class="muted">${esc((m.promoted_at || '').replace('T',' ').slice(0,19))}</td>
-        <td><button class="btn btn-sm" onclick="openModelInServing('${esc(m.model_id)}')">Serve / Test</button></td>
+        <td><button class="btn btn-sm" onclick="openModelInServing('${esc(m.model_id)}')">Serve / Test</button> <button class="btn btn-sm" onclick="checkModelDrift('${esc(m.model_id)}')">Drift</button></td>
       </tr>`).join('')
     : '<tr><td colspan="8" class="muted">No promoted models yet.</td></tr>';
 
@@ -2267,6 +2280,23 @@ function openModelInServing(modelId) {
     const sel = document.getElementById('srv-model-select');
     if (sel) { sel.value = modelId; loadServingModel(); }
   }, 120);
+}
+
+async function checkModelDrift(modelId) {
+  try {
+    const resp = await fetch(`/api/monitoring/${encodeURIComponent(modelId)}/drift`);
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.detail || 'Drift check failed');
+    alert(
+      `Drift Report for ${modelId}\n` +
+      `Status: ${data.status} (retrain=${data.retrain_recommended})\n` +
+      `Live samples: ${data.n_live_samples} | Max PSI: ${data.max_psi} | OOD rate: ${(data.ood_rate * 100).toFixed(1)}%\n` +
+      `Live p99 latency: ${data.live_latency_p99_ms ?? 'n/a'} ms\n` +
+      `Summary: ${(data.reasons || []).join(' ')}`
+    );
+  } catch (err) {
+    alert('Drift check error: ' + err.message);
+  }
 }
 
 function applyTheme(theme) {

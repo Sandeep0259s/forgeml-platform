@@ -43,6 +43,7 @@ from forgeml.data.clean import (
     load_dataframe,
 )
 from forgeml.data.relational import apply_relational_joins
+from forgeml.hpo import run_bayesian_hpo
 from forgeml.progress import (
     RunProgress,
     get_active_progress,
@@ -104,6 +105,25 @@ class TournamentRequest(BaseModel):
     cost_matrix: CostMatrixConfig | None = None
     slice_columns: list[str] = Field(default_factory=list)
     min_slice_score: float | None = None
+    max_p99_latency_ms: float | None = Field(default=None, gt=0.0)
+    hpo_trials: int = Field(
+        default=0,
+        ge=0,
+        le=100,
+        description="Optional Optuna Bayesian HPO trials per top finalist adapter.",
+    )
+    hpo_top_k: int = Field(
+        default=2,
+        ge=1,
+        le=5,
+        description="Number of top distinct finalist adapters to optimize with Optuna HPO.",
+    )
+    enable_stacking: bool = Field(
+        default=False,
+        description="Train and compete a leak-free OOF stacking ensemble of top base models.",
+    )
+    stacking_top_k: int = Field(default=3, ge=2, le=5)
+    stacking_mode: Literal["stacking", "blend"] = "stacking"
     max_minutes: float = Field(default=10.0, gt=0.1, le=120.0)
     seed: int = 42
     promote_winner: bool = True
@@ -163,7 +183,11 @@ def _expand_candidates(req: TournamentRequest) -> list[tuple[str, str, str, str,
     """Return list of (adapter, display_name, family, preset_label, hyperparameters)."""
     compatible = {m["name"] for m in list_tabular_models(req.task_type)}
     if "all" in req.models or not req.models:
-        chosen_models = [m["name"] for m in list_tabular_models(req.task_type)]
+        chosen_models = [
+            m["name"]
+            for m in list_tabular_models(req.task_type)
+            if m["name"] != "stacking_ensemble"
+        ]
     else:
         chosen_models = [m for m in req.models if m in compatible]
 
@@ -566,6 +590,225 @@ def run_auto_tournament(
             active_tracker.log(detail, level="ok" if trial.status == "ok" else "warn")
 
     leaderboard = _sort_leaderboard(trials, higher_is_better=higher_is_better)
+
+    def _eval_hp_on_splits(
+        cand_adapter: str,
+        cand_hp: dict[str, Any],
+        run_tag: str,
+    ) -> tuple[list[float], dict[str, list[float]], str | None]:
+        s_buckets: dict[str, list[float]] = {}
+        scores: list[float] = []
+        err_msg: str | None = None
+        try:
+            sub_cfg = RunConfig(
+                run_id=run_tag,
+                model_id=req.model_id,
+                adapter=cand_adapter,
+                task_type=req.task_type,
+                seed=req.seed,
+                dataset=DatasetConfig(
+                    path=req.dataset_path,
+                    target_column=req.target_column,
+                    target_columns=req.target_columns,
+                    label_delimiter=req.label_delimiter,
+                    group_column=req.group_column,
+                    split_strategy="pre_split",
+                ),
+                cleaning=req.cleaning,
+                feature_engineering=req.feature_engineering,
+                feature_selection=req.feature_selection,
+                hyperparameters=cand_hp,
+                evaluation=EvaluationConfig(
+                    primary_metric=primary_metric,
+                    higher_is_better=higher_is_better,
+                    calibration=req.calibration,
+                    optimize_threshold=req.optimize_threshold,
+                    cost_matrix=req.cost_matrix,
+                    slice_columns=req.slice_columns,
+                    min_slice_score=req.min_slice_score,
+                    max_p99_latency_ms=req.max_p99_latency_ms,
+                ),
+                mlflow=MLflowConfig(
+                    tracking_uri=tracking_uri,
+                    experiment_name=f"forgeml-{req.model_id}",
+                ),
+                hardware=HardwareConfig(device="auto"),
+            )
+            tok_inner = set_active_progress(None)
+            try:
+                for scheme_name, tr_idx, va_idx in shared_splits:
+                    tr_df = dev_df.iloc[tr_idx].reset_index(drop=True)
+                    va_df = dev_df.iloc[va_idx].reset_index(drop=True)
+                    bundle = DataBundle(splits={"train": tr_df, "val": va_df})
+                    trainer = create_trainer(sub_cfg)
+                    res = trainer.fit(bundle)
+                    sc = res.metrics.get(primary_metric)
+                    if sc is not None:
+                        s_buckets.setdefault(scheme_name, []).append(float(sc))
+                        scores.append(float(sc))
+            finally:
+                reset_active_progress(tok_inner)
+        except Exception as exc:
+            err_msg = str(exc)
+        return scores, s_buckets, err_msg
+
+    # Optional Optuna Bayesian HPO on top distinct finalist adapters (v2.4)
+    if req.hpo_trials > 0 and time.monotonic() < deadline:
+        finalists: list[TrialResult] = []
+        seen_adapters: set[str] = set()
+        for t in leaderboard:
+            if (
+                t.status == "ok"
+                and t.adapter not in seen_adapters
+                and t.adapter not in {"custom", "stacking_ensemble"}
+            ):
+                seen_adapters.add(t.adapter)
+                finalists.append(t)
+            if len(finalists) >= req.hpo_top_k:
+                break
+
+        for f_idx, finalist in enumerate(finalists, start=1):
+            if time.monotonic() >= deadline:
+                break
+            if active_tracker is not None:
+                active_tracker.log(
+                    f"[HPO {f_idx}/{len(finalists)}] Bayesian HPO ({req.hpo_trials} trials) "
+                    f"on finalist {finalist.display_name}..."
+                )
+            hpo_t0 = time.perf_counter()
+            best_split_buckets: dict[str, list[float]] = {}
+            best_split_scores: list[float] = []
+            hpo_counter = 0
+
+            def _hpo_objective(
+                sampled_hp: dict[str, Any],
+                *,
+                _adapter: str = finalist.adapter,
+                _f_idx: int = f_idx,
+            ) -> float | None:
+                nonlocal hpo_counter, best_split_buckets, best_split_scores
+                hpo_counter += 1
+                if time.monotonic() >= deadline:
+                    return None
+                sc_list, buckets, err = _eval_hp_on_splits(
+                    _adapter, sampled_hp, f"{run_prefix}_hpo{_f_idx}_{hpo_counter}"
+                )
+                if err or not sc_list:
+                    return None
+                mean_val = float(np.mean(sc_list))
+                prev_best = float(np.mean(best_split_scores)) if best_split_scores else None
+                is_imp = prev_best is None or (
+                    mean_val > prev_best if higher_is_better else mean_val < prev_best
+                )
+                if is_imp:
+                    best_split_scores = list(sc_list)
+                    best_split_buckets = dict(buckets)
+                return mean_val
+
+            hpo_res = run_bayesian_hpo(
+                adapter=finalist.adapter,
+                task_type=req.task_type,
+                objective_fn=_hpo_objective,
+                n_trials=req.hpo_trials,
+                higher_is_better=higher_is_better,
+                seed=req.seed + f_idx * 17,
+                base_params=finalist.hyperparameters,
+                timeout_sec=max(5.0, deadline - time.monotonic()),
+            )
+            hpo_elapsed = round(time.perf_counter() - hpo_t0, 3)
+            if best_split_scores:
+                arr = np.asarray(best_split_scores, dtype=float)
+                per_scheme = {k: round(float(np.mean(v)), 5) for k, v in best_split_buckets.items()}
+                hpo_trial = TrialResult(
+                    trial_id=f"{finalist.adapter}__hpo_{hpo_res['engine']}",
+                    adapter=finalist.adapter,
+                    display_name=f"{finalist.display_name} (HPO)",
+                    family=finalist.family,
+                    preset=f"optuna_{req.hpo_trials}t",
+                    hyperparameters=hpo_res["best_params"],
+                    primary_metric=primary_metric,
+                    mean_score=round(float(np.mean(arr)), 5),
+                    std_score=round(float(np.std(arr)), 5),
+                    min_score=round(float(np.min(arr)), 5),
+                    max_score=round(float(np.max(arr)), 5),
+                    per_scheme_scores=per_scheme,
+                    train_time_sec=hpo_elapsed,
+                    status="ok",
+                )
+                trials.append(hpo_trial)
+                leaderboard = _sort_leaderboard(trials, higher_is_better=higher_is_better)
+                if active_tracker is not None:
+                    active_tracker.log(
+                        f"[HPO] {hpo_trial.display_name} -> "
+                        f"{primary_metric}={hpo_trial.mean_score:.4f} "
+                        f"(engine={hpo_res['engine']}, {hpo_res['n_completed']} trials)",
+                        level="ok",
+                    )
+
+    # Optional leak-free OOF Stacking/Blending Ensemble of top distinct base adapters (v2.4)
+    if (
+        req.enable_stacking
+        and req.task_type in {"classification", "regression"}
+        and time.monotonic() < deadline
+    ):
+        top_bases: list[TrialResult] = []
+        seen_base: set[str] = set()
+        for t in leaderboard:
+            if (
+                t.status == "ok"
+                and t.adapter not in seen_base
+                and t.adapter not in {"stacking_ensemble", "custom"}
+            ):
+                seen_base.add(t.adapter)
+                top_bases.append(t)
+            if len(top_bases) >= req.stacking_top_k:
+                break
+
+        if len(top_bases) >= 2:
+            base_specs = [{"adapter": t.adapter, "params": t.hyperparameters} for t in top_bases]
+            stack_hp: dict[str, Any] = {
+                "mode": req.stacking_mode,
+                "cv": 3,
+                "base_models": base_specs,
+            }
+            if active_tracker is not None:
+                names = [t.adapter for t in top_bases]
+                active_tracker.log(
+                    f"[Ensemble] Competing stacking_ensemble ({req.stacking_mode}) over {names}..."
+                )
+            st_t0 = time.perf_counter()
+            sc_list, buckets, st_err = _eval_hp_on_splits(
+                "stacking_ensemble", stack_hp, f"{run_prefix}_stacking"
+            )
+            st_elapsed = round(time.perf_counter() - st_t0, 3)
+            if not st_err and sc_list:
+                arr = np.asarray(sc_list, dtype=float)
+                per_scheme = {k: round(float(np.mean(v)), 5) for k, v in buckets.items()}
+                st_trial = TrialResult(
+                    trial_id=f"stacking_ensemble__{req.stacking_mode}",
+                    adapter="stacking_ensemble",
+                    display_name=f"Stacking Ensemble ({'+'.join(t.adapter for t in top_bases)})",
+                    family="Ensemble",
+                    preset=req.stacking_mode,
+                    hyperparameters=stack_hp,
+                    primary_metric=primary_metric,
+                    mean_score=round(float(np.mean(arr)), 5),
+                    std_score=round(float(np.std(arr)), 5),
+                    min_score=round(float(np.min(arr)), 5),
+                    max_score=round(float(np.max(arr)), 5),
+                    per_scheme_scores=per_scheme,
+                    train_time_sec=st_elapsed,
+                    status="ok",
+                )
+                trials.append(st_trial)
+                leaderboard = _sort_leaderboard(trials, higher_is_better=higher_is_better)
+                if active_tracker is not None:
+                    active_tracker.log(
+                        f"[Ensemble] {st_trial.display_name} -> "
+                        f"{primary_metric}={st_trial.mean_score:.4f}",
+                        level="ok",
+                    )
+
     winner = next((t for t in leaderboard if t.status == "ok"), None)
 
     if active_tracker is not None:
@@ -624,6 +867,7 @@ def run_auto_tournament(
                 cost_matrix=req.cost_matrix,
                 slice_columns=req.slice_columns,
                 min_slice_score=req.min_slice_score,
+                max_p99_latency_ms=req.max_p99_latency_ms,
             ),
             export=ExportConfig(
                 format="joblib",

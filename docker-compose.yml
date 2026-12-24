@@ -1,0 +1,50 @@
+services:
+  forgeml:
+    build:
+      context: .
+      dockerfile: ${FORGEML_DOCKERFILE:-Dockerfile}
+    image: forgeml-platform:latest
+    container_name: forgeml-studio
+    ports:
+      - "${FORGEML_PORT:-5000}:5000"
+    environment:
+      FORGEML_HOST: "0.0.0.0"
+      FORGEML_PORT: "5000"
+      FORGEML_PROD_DIR: "/app/prod"
+      FORGEML_ARTIFACTS_DIR: "/app/artifacts"
+      FORGEML_MONITORING_DIR: "/app/artifacts/monitoring"
+      FORGEML_TRACKING_URI: "${FORGEML_TRACKING_URI:-sqlite:////app/mlflow.db}"
+      FORGEML_API_KEY: "${FORGEML_API_KEY:-}"
+      FORGEML_REMOTE_BUNDLE_URI: "${FORGEML_REMOTE_BUNDLE_URI:-}"
+    volumes:
+      - ./prod:/app/prod
+      - ./artifacts:/app/artifacts
+      - ./data/raw:/app/data/raw
+      - ./configs/runs:/app/configs/runs
+      - ./mlflow.db:/app/mlflow.db
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:5000/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  mlflow:
+    image: forgeml-platform:latest
+    container_name: forgeml-mlflow
+    profiles: ["mlflow-ui"]
+    command:
+      - mlflow
+      - ui
+      - --backend-store-uri
+      - sqlite:////app/mlflow.db
+      - --host
+      - 0.0.0.0
+      - --port
+      - "5001"
+    ports:
+      - "5001:5001"
+    volumes:
+      - ./mlflow.db:/app/mlflow.db
+      - ./mlartifacts:/app/mlartifacts
+    restart: unless-stopped

@@ -433,6 +433,32 @@ def package_and_promote(
     schema_path.write_text(json.dumps(schema, indent=2), encoding="utf-8")
     exported_artifacts["schema"] = str(schema_path)
 
+    # Save compact training reference stats for live PSI/KS drift monitoring (v2.4)
+    if (
+        config.adapter != "qlora_sft"
+        and data_bundle.train is not None
+        and not data_bundle.train.empty
+    ):
+        from forgeml.monitoring.drift import build_reference_profile
+
+        excluded_cols = {
+            c
+            for c in (
+                config.dataset.target_column,
+                config.dataset.group_column,
+                "cv_fold",
+                *config.dataset.target_columns,
+            )
+            if c
+        }
+        ref_profile = build_reference_profile(
+            data_bundle.train,
+            exclude_columns=excluded_cols,
+        )
+        ref_path = bundle_dir / "reference_stats.json"
+        ref_path.write_text(json.dumps(ref_profile, indent=2), encoding="utf-8")
+        exported_artifacts["reference_stats"] = str(ref_path)
+
     viz_manifest = build_viz_manifest(
         config=config,
         eval_report=eval_report,
@@ -456,6 +482,7 @@ def package_and_promote(
         "primary_score": eval_report.primary_score,
         "higher_is_better": eval_report.higher_is_better,
         "decision_threshold": eval_report.decision_threshold,
+        "latency_ms": eval_report.latency_ms,
         "gate_passed": gate_decision.passed,
         "promoted": gate_decision.passed,
         "dataset_hash": data_bundle.dataset_hash,

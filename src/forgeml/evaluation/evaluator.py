@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import time
 from pathlib import Path
 from typing import Any
 
@@ -50,6 +51,7 @@ class EvaluationReport(BaseModel):
     decision_threshold: float | None = None
     slice_metrics: dict[str, dict[str, dict[str, float | int]]] = Field(default_factory=dict)
     worst_slice: dict[str, Any] | None = None
+    latency_ms: dict[str, float] | None = None
     plot_paths: dict[str, str] = Field(default_factory=dict)
     sample_predictions: list[dict[str, Any]] = Field(default_factory=list)
 
@@ -431,6 +433,43 @@ def _compute_slice_metrics_and_plot(
     return slice_metrics, worst, plot_path
 
 
+def _benchmark_single_row_latency(
+    pipeline: Any,
+    X_eval: pd.DataFrame,
+    *,
+    max_samples: int = 40,
+) -> dict[str, float] | None:
+    """Measure warm single-row inference latency (p50/p95/p99/mean ms) for SLA gating."""
+    if pipeline is None or X_eval is None or X_eval.empty:
+        return None
+    n = min(max_samples, len(X_eval))
+    sample_df = X_eval.iloc[:n]
+    # 3 warmup passes to eliminate first-call JIT/cache skew
+    with contextlib.suppress(Exception):
+        warm_row = sample_df.iloc[[0]]
+        for _ in range(3):
+            pipeline.predict(warm_row)
+    latencies: list[float] = []
+    for idx in range(n):
+        row_df = sample_df.iloc[[idx]]
+        t0 = time.perf_counter()
+        try:
+            pipeline.predict(row_df)
+        except Exception:
+            return None
+        latencies.append((time.perf_counter() - t0) * 1000.0)
+    if not latencies:
+        return None
+    arr = np.asarray(latencies, dtype=float)
+    return {
+        "p50_ms": round(float(np.percentile(arr, 50)), 4),
+        "p95_ms": round(float(np.percentile(arr, 95)), 4),
+        "p99_ms": round(float(np.percentile(arr, 99)), 4),
+        "mean_ms": round(float(np.mean(arr)), 4),
+        "n_samples": float(len(latencies)),
+    }
+
+
 def evaluate_candidate(
     *,
     config: RunConfig,
@@ -710,6 +749,27 @@ def evaluate_candidate(
         cv_metrics=cv_metrics,
     )
 
+    # Benchmark single-row inference latency for joblib pipelines (p99 SLA gate)
+    latency_ms: dict[str, float] | None = None
+    if config.adapter != "qlora_sft":
+        eval_df_lat = data_bundle.splits[eval_split]
+        joblib_p = Path(stage_2_output.get("exported_path", ""))
+        if not joblib_p.exists():
+            joblib_p = Path(stage_2_output.get("artifact_dir", "")) / "model.joblib"
+        if joblib_p.exists() and not eval_df_lat.empty:
+            with contextlib.suppress(Exception):
+                loaded_art = joblib.load(joblib_p)
+                pipe = loaded_art.get("pipeline")
+                f_cols = loaded_art.get("feature_columns")
+                if pipe is not None and f_cols:
+                    avail = [c for c in f_cols if c in eval_df_lat.columns]
+                    if len(avail) == len(f_cols):
+                        latency_ms = _benchmark_single_row_latency(pipe, eval_df_lat[f_cols])
+                        if latency_ms is not None:
+                            metrics["latency_p50_ms"] = latency_ms["p50_ms"]
+                            metrics["latency_p95_ms"] = latency_ms["p95_ms"]
+                            metrics["latency_p99_ms"] = latency_ms["p99_ms"]
+
     report = EvaluationReport(
         model_id=config.model_id,
         run_id=config.run_id,
@@ -726,6 +786,7 @@ def evaluate_candidate(
         decision_threshold=decision_threshold,
         slice_metrics=slice_metrics,
         worst_slice=worst_slice,
+        latency_ms=latency_ms,
         plot_paths=plot_paths,
         sample_predictions=sample_predictions,
     )

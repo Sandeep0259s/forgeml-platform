@@ -42,7 +42,7 @@
    - Image classification/regression via `timm` (ConvNeXt, EfficientNet, Swin, ViT) with Grad-CAM saliency maps and ONNX/TorchScript export.
    - Unified tabular + text + image multimodal fusion trainer.
 
-### v2.4 — HPO, Ensembling, Live Drift Ops & Cloud/Container Portability
+### v2.4 — HPO, Ensembling, Live Drift Ops & Cloud/Container Portability ✅ Completed
 10. **Optuna Bayesian HPO & Stacking/Blending Ensembles** on Auto-Tournament finalists.
 11. **Production SLA & Drift CT:** **p99 Latency Promotion Gate**, live prediction logging, KS/PSI/Evidently drift detection, and automated Prefect retraining triggers.
 12. **Containerization & Cloud-Ready Deployment (Any Device / Any Cloud):**

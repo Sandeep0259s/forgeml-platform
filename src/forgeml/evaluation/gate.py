@@ -158,6 +158,22 @@ def run_promotion_gate(
                 }
             )
 
+    # p99 inference latency SLA guardrail (v2.4)
+    max_p99 = config.evaluation.max_p99_latency_ms
+    lat_info = candidate_report.latency_ms
+    if decision.passed and max_p99 is not None and lat_info is not None and "p99_ms" in lat_info:
+        p99_val = float(lat_info["p99_ms"])
+        if p99_val > max_p99:
+            decision = decision.model_copy(
+                update={
+                    "passed": False,
+                    "reason": (
+                        f"Latency SLA gate failed: single-row p99={p99_val:.3f}ms "
+                        f"exceeds max_p99_latency_ms={max_p99:.3f}ms."
+                    ),
+                }
+            )
+
     if output_dir is not None:
         out_path = Path(output_dir)
         out_path.mkdir(parents=True, exist_ok=True)

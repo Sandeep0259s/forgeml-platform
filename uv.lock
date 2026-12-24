@@ -932,6 +932,18 @@ wheels = [
 ]
 
 [[package]]
+name = "colorlog"
+version = "6.12.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "colorama", marker = "sys_platform == 'win32'" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/8c/55/ba79756cb90c8d69d599d57785398ac87bba7b19c80e87f4e8a562197c93/colorlog-6.12.0.tar.gz", hash = "sha256:2a7924c1dadf18b22a0eb8b06d1c7b01d5341707ec1641eb6fcc4fde0c3e8e5f", size = 18151, upload-time = "2026-07-23T13:40:40.71Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/d4/19/0b6647bf5e331521e55d2b63bfbdc210bd9cd605189273f03614a05f702d/colorlog-6.12.0-py3-none-any.whl", hash = "sha256:30d392604e9110045a2c2aeefc27d7a017abbab63f3a8aee594eac0801df784e", size = 12239, upload-time = "2026-07-23T13:40:39.562Z" },
+]
+
+[[package]]
 name = "configobj"
 version = "5.0.9"
 source = { registry = "https://pypi.org/simple" }
@@ -1886,6 +1898,9 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+cloud = [
+    { name = "fsspec" },
+]
 data = [
     { name = "duckdb" },
     { name = "polars" },
@@ -1896,6 +1911,9 @@ dev = [
 ]
 embeddings = [
     { name = "sentence-transformers" },
+]
+hpo = [
+    { name = "optuna" },
 ]
 llm = [
     { name = "accelerate" },
@@ -1942,10 +1960,12 @@ requires-dist = [
     { name = "dvc", specifier = ">=3.50" },
     { name = "faiss-cpu", marker = "extra == 'retrieval'", specifier = ">=1.8" },
     { name = "fastapi", marker = "extra == 'serving'", specifier = ">=0.115" },
+    { name = "fsspec", marker = "extra == 'cloud'", specifier = ">=2024.6" },
     { name = "lightgbm", marker = "extra == 'tabular'", specifier = ">=4.5" },
     { name = "mlflow", specifier = ">=2.16" },
     { name = "onnx", marker = "extra == 'tabular'", specifier = ">=1.16" },
     { name = "onnxruntime", marker = "extra == 'tabular'", specifier = ">=1.19" },
+    { name = "optuna", marker = "extra == 'hpo'", specifier = ">=4.0" },
     { name = "pandas", specifier = ">=2.2" },
     { name = "peft", marker = "extra == 'llm'", specifier = ">=0.13" },
     { name = "pillow", marker = "extra == 'vision'", specifier = ">=10.0" },
@@ -1968,7 +1988,7 @@ requires-dist = [
     { name = "uvicorn", extras = ["standard"], marker = "extra == 'serving'", specifier = ">=0.30" },
     { name = "xgboost", marker = "extra == 'tabular'", specifier = ">=2.1" },
 ]
-provides-extras = ["dev", "tabular", "llm", "wizard", "serving", "data", "embeddings", "vision", "retrieval"]
+provides-extras = ["dev", "tabular", "llm", "wizard", "serving", "data", "embeddings", "vision", "retrieval", "hpo", "cloud"]
 
 [[package]]
 name = "frozenlist"
@@ -4256,6 +4276,25 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/c7/23/48b8eaade2d11e6e72631fa1c6fec657fb9599a31336e6e6b7585d08a7b7/opentelemetry_semantic_conventions-0.67b2.tar.gz", hash = "sha256:cdde2abfd9599c97a4bcf297a1554806e5b006f86e5213897ec6c14505bc4f90", size = 163098, upload-time = "2026-12-17T10:11:29.694Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/2b/49/509e73f2c0836283e7b10257b5d1bc700e932b0ed6cf260db4586509bc1d/opentelemetry_semantic_conventions-0.67b2-py3-none-any.whl", hash = "sha256:aae493a3c8c5947a905bc4ed4983b2a38d149f312e5cf43098bb697abcb3d8c5", size = 223063, upload-time = "2026-12-17T10:11:14.784Z" },
+]
+
+[[package]]
+name = "optuna"
+version = "5.1.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "alembic" },
+    { name = "colorlog" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+    { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+    { name = "packaging" },
+    { name = "pyyaml" },
+    { name = "sqlalchemy" },
+    { name = "tqdm" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/80/f5/f1fd6532a5453131cf441837106185188184795819424dee183f1e268abc/optuna-5.1.0.tar.gz", hash = "sha256:6a4eed79680fdb4f0a70e9a9a59530ae8e9e976db1362e4660de1fdd89434e67", size = 512428, upload-time = "2026-11-16T05:08:55.679Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/fb/4d/2f5ceae39b004f14d84f6f6f9dec2d17f194074c10ccc82a64bb6162a64e/optuna-5.1.0-py3-none-any.whl", hash = "sha256:aba6a73d32e4ccf58c00ea70a60bf5bcece6b34defb024474dddd0962dc070b1", size = 442816, upload-time = "2026-11-16T05:08:54.264Z" },
 ]
 
 [[package]]

@@ -306,11 +306,67 @@ def tournament(
 
 
 @app.command()
+def drift(
+    model_id: Annotated[str, typer.Argument(help="Promoted model_id to evaluate drift for.")],
+    prod_dir: Annotated[Path, typer.Option("--prod-dir")] = Path("prod"),
+    monitoring_dir: Annotated[Path, typer.Option("--monitoring-dir")] = Path(
+        "artifacts/monitoring"
+    ),
+    min_samples: Annotated[int, typer.Option("--min-samples")] = 10,
+) -> None:
+    """Compute live PSI/KS feature drift & OOD rate for a deployed model."""
+    from forgeml.monitoring.drift import compute_drift_report
+
+    rep = compute_drift_report(
+        prod_dir=prod_dir,
+        monitoring_dir=monitoring_dir,
+        model_id=model_id,
+        min_samples=min_samples,
+    )
+    typer.echo(rep.model_dump_json(indent=2))
+
+
+@app.command("sync-bundle")
+def sync_bundle(
+    direction: Annotated[str, typer.Argument(help="'push' or 'pull'")],
+    model_id: Annotated[str, typer.Argument(help="Logical model_id in prod/.")],
+    remote_uri: Annotated[
+        str,
+        typer.Option("--remote-uri", help="Remote URI (s3://..., gs://..., or local mirror path)."),
+    ],
+    prod_dir: Annotated[Path, typer.Option("--prod-dir")] = Path("prod"),
+) -> None:
+    """Push or pull a promoted production bundle between local prod/ and cloud object storage."""
+    import json
+
+    from forgeml.cloud import pull_bundle_from_remote, sync_bundle_to_remote
+
+    if direction == "push":
+        res = sync_bundle_to_remote(
+            local_prod_dir=prod_dir, model_id=model_id, remote_uri=remote_uri
+        )
+    elif direction == "pull":
+        res = pull_bundle_from_remote(
+            remote_uri=remote_uri, model_id=model_id, local_prod_dir=prod_dir
+        )
+    else:
+        typer.echo("direction must be 'push' or 'pull'.")
+        raise typer.Exit(code=2)
+    typer.echo(json.dumps(res, indent=2))
+
+
+@app.command()
 def ui(
     prod_dir: Annotated[
         Path,
         typer.Option("--prod-dir", help="Production bundles directory to serve."),
     ] = Path("prod"),
+    tracking_uri: Annotated[
+        str | None,
+        typer.Option(
+            "--tracking-uri", help="MLflow tracking URI (defaults to FORGEML_TRACKING_URI)."
+        ),
+    ] = None,
     host: Annotated[str, typer.Option("--host", help="Bind host.")] = "127.0.0.1",
     port: Annotated[
         int, typer.Option("--port", help="Port for unified ForgeML Control Plane.")
@@ -321,7 +377,7 @@ def ui(
 
     from forgeml.serving.app import create_app
 
-    api = create_app(prod_dir=prod_dir)
+    api = create_app(prod_dir=prod_dir, tracking_uri=tracking_uri)
     uvicorn.run(api, host=host, port=port)
 
 
@@ -331,6 +387,12 @@ def serve(
         Path,
         typer.Option("--prod-dir", help="Production bundles directory to serve."),
     ] = Path("prod"),
+    tracking_uri: Annotated[
+        str | None,
+        typer.Option(
+            "--tracking-uri", help="MLflow tracking URI (defaults to FORGEML_TRACKING_URI)."
+        ),
+    ] = None,
     host: Annotated[str, typer.Option("--host", help="Bind host.")] = "127.0.0.1",
     port: Annotated[int, typer.Option("--port", help="Bind port.")] = 5000,
 ) -> None:
@@ -339,7 +401,7 @@ def serve(
 
     from forgeml.serving.app import create_app
 
-    api = create_app(prod_dir=prod_dir)
+    api = create_app(prod_dir=prod_dir, tracking_uri=tracking_uri)
     uvicorn.run(api, host=host, port=port)
 
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import math
-import os
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -13,9 +13,10 @@ import joblib
 import numpy as np
 import pandas as pd
 from fastapi import FastAPI, HTTPException, Request, status
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
+from forgeml.cloud import load_settings
 from forgeml.config import (
     ANOMALY_ADAPTERS,
     CLUSTERING_ADAPTERS,
@@ -24,6 +25,7 @@ from forgeml.config import (
     TABULAR_ADAPTERS,
     VISION_ADAPTERS,
 )
+from forgeml.monitoring.drift import InferenceLogger
 from forgeml.trainers.tabular_trainer import score_ood_record
 
 HTTP_422 = getattr(status, "HTTP_422_UNPROCESSABLE_CONTENT", 422)
@@ -465,25 +467,55 @@ def _predict_single(bundle: LoadedModelBundle, payload: dict[str, Any]) -> Predi
 def create_app(
     prod_dir: str | Path | None = None,
     tracking_uri: str | None = None,
+    monitoring_dir: str | Path | None = None,
+    api_key: str | None = None,
 ) -> FastAPI:
     """Build the unified ForgeML Control Plane (MLflow-style Studio UI + Serving API)."""
     from forgeml.serving.studio_api import create_studio_router
 
-    resolved_prod = Path(prod_dir or os.environ.get("FORGEML_PROD_DIR", "prod"))
-    resolved_tracking = tracking_uri or os.environ.get(
-        "FORGEML_TRACKING_URI", "sqlite:///mlflow.db"
-    )
+    settings = load_settings()
+    resolved_prod = Path(prod_dir or settings.prod_dir)
+    resolved_tracking = tracking_uri or settings.tracking_uri
+    if monitoring_dir is not None:
+        resolved_monitoring = Path(monitoring_dir)
+    elif prod_dir is not None and Path(prod_dir).resolve() != Path("prod").resolve():
+        resolved_monitoring = resolved_prod.parent / "monitoring"
+    else:
+        resolved_monitoring = Path(settings.monitoring_dir)
+    resolved_api_key = api_key if api_key is not None else settings.api_key
+
     store = ModelBundleStore(resolved_prod)
+    inference_logger = InferenceLogger(resolved_monitoring)
 
     api = FastAPI(
         title="ForgeML Control Plane & Serving API",
-        version="0.1.0",
+        version="0.2.4",
         description=(
-            "Unified MLflow-style Control Plane (Wizard, Experiments, Prod Registry) "
+            "Unified MLflow-style Control Plane (Wizard, Experiments, Prod Registry, Drift Ops) "
             "and schema-validated FastAPI inference server."
         ),
     )
     api.state.bundle_store = store
+    api.state.inference_logger = inference_logger
+
+    if resolved_api_key:
+
+        @api.middleware("http")
+        async def api_key_guard(request: Request, call_next: Any) -> Any:
+            path = request.url.path
+            # Keep readiness probe, UI shell, and OpenAPI docs accessible; protect /predict & /api
+            if path.startswith("/predict") or path.startswith("/api"):
+                auth_header = request.headers.get("authorization", "")
+                x_key = request.headers.get("x-api-key", "")
+                bearer = (
+                    auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
+                )
+                if bearer != resolved_api_key and x_key != resolved_api_key:
+                    return JSONResponse(
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        content={"detail": "Invalid or missing ForgeML API key."},
+                    )
+            return await call_next(request)
 
     static_index = Path(__file__).resolve().parent / "static" / "index.html"
 
@@ -495,6 +527,7 @@ def create_app(
         create_studio_router(
             prod_dir=resolved_prod,
             tracking_uri=resolved_tracking,
+            monitoring_dir=resolved_monitoring,
         )
     )
 
@@ -503,6 +536,7 @@ def create_app(
         return {
             "status": "ok",
             "prod_dir": str(resolved_prod),
+            "auth_enabled": bool(resolved_api_key),
             "models": [m["model_id"] for m in store.list_models()],
         }
 
@@ -556,7 +590,19 @@ def create_app(
                 status_code=HTTP_422,
                 detail=validation_errors,
             )
-        return _predict_single(loaded, payload)
+        t0 = time.perf_counter()
+        envelope = _predict_single(loaded, payload)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        inference_logger.log_prediction(
+            model_id=loaded.model_id,
+            model_version=envelope.model_version,
+            features=payload,
+            prediction=envelope.prediction,
+            confidence=envelope.confidence,
+            ood_score=envelope.ood_score,
+            latency_ms=elapsed_ms,
+        )
+        return envelope
 
     @api.post("/predict/{model_id}/batch", response_model=BatchPredictionResponse)
     async def predict_batch(model_id: str, request: Request) -> BatchPredictionResponse:
@@ -594,7 +640,21 @@ def create_app(
                 detail=all_errors,
             )
 
-        results = [_predict_single(loaded, item) for item in records]
+        results: list[PredictionEnvelope] = []
+        for item in records:
+            t0 = time.perf_counter()
+            env = _predict_single(loaded, item)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            inference_logger.log_prediction(
+                model_id=loaded.model_id,
+                model_version=env.model_version,
+                features=item,
+                prediction=env.prediction,
+                confidence=env.confidence,
+                ood_score=env.ood_score,
+                latency_ms=elapsed_ms,
+            )
+            results.append(env)
         return BatchPredictionResponse(
             model_id=loaded.model_id,
             model_version=str(loaded.manifest.get("model_version", loaded.manifest.get("run_id"))),

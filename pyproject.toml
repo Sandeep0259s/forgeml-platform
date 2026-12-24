@@ -63,6 +63,12 @@ vision = [
 retrieval = [
     "faiss-cpu>=1.8",
 ]
+hpo = [
+    "optuna>=4.0",
+]
+cloud = [
+    "fsspec>=2024.6",
+]
 
 [project.scripts]
 forgeml = "forgeml.cli:app"

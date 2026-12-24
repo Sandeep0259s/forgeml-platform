@@ -53,6 +53,7 @@ TABULAR_ADAPTERS: tuple[str, ...] = (
     "lightgbm",
     "catboost",
     "mlp",
+    "stacking_ensemble",
     "custom",
     "xgboost_clf",
     "lightgbm_clf",
@@ -286,6 +287,11 @@ class EvaluationConfig(BaseModel):
     cost_matrix: CostMatrixConfig | None = None
     slice_columns: list[str] = Field(default_factory=list)
     min_slice_score: float | None = None
+    max_p99_latency_ms: float | None = Field(
+        default=None,
+        gt=0.0,
+        description="Optional p99 single-row inference latency SLA ceiling in milliseconds.",
+    )
     ood_detection: bool = True
 
 

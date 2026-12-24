@@ -520,15 +520,15 @@ def test_auto_tournament_multi_model_multi_split_and_catalog_api(tmp_path: Path)
     snap = tracker.snapshot()
     assert len(snap["live_metrics"]["leaderboard"]) == 5
 
-    # Verify catalog endpoint & regression compatibility filter
-    assert len(list_tabular_models("classification")) == 12
-    assert len(list_tabular_models("regression")) == 11  # excludes naive_bayes
+    # Verify catalog endpoint & regression compatibility filter (12 base models + stacking_ensemble)
+    assert len(list_tabular_models("classification")) == 13
+    assert len(list_tabular_models("regression")) == 12  # excludes naive_bayes
 
     app = create_app(prod_dir=tmp_path / "prod", tracking_uri=f"sqlite:///{tmp_path / 'mlflow.db'}")
     client = TestClient(app)
     cat_resp = client.get("/api/models/catalog?task_type=regression")
     assert cat_resp.status_code == 200
-    assert len(cat_resp.json()["tabular_models"]) == 11
+    assert len(cat_resp.json()["tabular_models"]) == 12
 
     # Also verify promoted tournament winner serves cleanly
     sample = df.drop(columns=["target"]).iloc[0].to_dict()

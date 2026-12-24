@@ -223,6 +223,17 @@ TABULAR_MODEL_CATALOG: dict[str, TabularModelSpec] = {
             "compact": {"hidden_layer_sizes": [64, 32], "max_iter": 300, "alpha": 1e-2},
         },
     ),
+    "stacking_ensemble": TabularModelSpec(
+        name="stacking_ensemble",
+        display_name="Stacking / Blending Ensemble",
+        family="Ensemble",
+        supported_tasks=("classification", "regression"),
+        needs_scaling=True,
+        presets={
+            "default": {"mode": "stacking", "cv": 3},
+            "soft_blend": {"mode": "blend"},
+        },
+    ),
     # v2.2 Unsupervised Anomaly Detection
     "isolation_forest": TabularModelSpec(
         name="isolation_forest",
@@ -589,6 +600,17 @@ def build_tabular_estimator(
             hp.setdefault("eval_metric", "logloss")
         base_clf = xgb.XGBClassifier(**hp)
         return MultiOutputClassifier(base_clf) if is_multilabel else base_clf
+
+    if canon == "stacking_ensemble":
+        from forgeml.trainers.stacking_trainer import build_stacking_estimator
+
+        return build_stacking_estimator(
+            config,
+            device=device,
+            n_classes=n_classes,
+            n_rows=n_rows,
+            build_base_fn=build_tabular_estimator,
+        )
 
     if canon == "custom":
         class_path = hp.get("class_path")

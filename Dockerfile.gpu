@@ -1,0 +1,44 @@
+# ForgeML Production CUDA GPU Container (RTX / L4 / A10G / T4 Cloud GPU VMs)
+FROM nvidia/cuda:12.4.1-runtime-ubuntu22.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    FORGEML_HOST=0.0.0.0 \
+    FORGEML_PORT=5000 \
+    FORGEML_PROD_DIR=/app/prod \
+    FORGEML_ARTIFACTS_DIR=/app/artifacts \
+    FORGEML_MONITORING_DIR=/app/artifacts/monitoring \
+    FORGEML_TRACKING_URI=sqlite:////app/mlflow.db
+
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3.11 \
+    python3.11-venv \
+    python3-pip \
+    build-essential \
+    curl \
+    git \
+    libgomp1 \
+    && ln -sf /usr/bin/python3.11 /usr/bin/python \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY pyproject.toml README.md ./
+COPY src ./src
+COPY pipelines ./pipelines
+COPY configs/base.yaml ./configs/base.yaml
+COPY configs/templates ./configs/templates
+
+RUN python -m pip install --upgrade pip \
+    && python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124 \
+    && python -m pip install -e ".[serving,tabular,data,embeddings,vision,hpo,cloud]" \
+    && mkdir -p /app/prod /app/artifacts/monitoring /app/data/raw /app/configs/runs
+
+EXPOSE 5000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:5000/health || exit 1
+
+CMD ["sh", "-c", "forgeml ui --prod-dir ${FORGEML_PROD_DIR} --tracking-uri ${FORGEML_TRACKING_URI} --host ${FORGEML_HOST} --port ${FORGEML_PORT}"]
