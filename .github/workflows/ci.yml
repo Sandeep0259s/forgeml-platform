@@ -9,18 +9,20 @@ on:
 jobs:
   lint-and-test:
     runs-on: ubuntu-latest
+    env:
+      GIT_DEFAULT_HASH: sha256
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@v10
 
       - name: Set up Python
         run: uv python install 3.12
 
       - name: Install dependencies (CPU-safe)
-        run: uv sync --extra dev
+        run: uv sync --extra dev --extra serving
 
       - name: Run ruff lint
         run: uv run ruff check src pipelines tests
@@ -29,4 +31,4 @@ jobs:
         run: uv run ruff format --check src pipelines tests
 
       - name: Run CPU-safe unit tests
-        run: uv run pytest
+        run: uv run pytest -v
