@@ -133,7 +133,7 @@ def create_studio_router(
     """Create API router for Studio Wizard, MLflow Explorer, and Prod Registry."""
     router = APIRouter(prefix="/api", tags=["studio"])
     store = ModelBundleStore(prod_dir)
-    job_registry = RunProgressRegistry()
+    job_registry = RunProgressRegistry(history_path=eval_dir.parent / "jobs_history.json")
 
     @router.get("/models/catalog")
     def api_model_catalog(task_type: str | None = None) -> dict[str, Any]:

@@ -563,3 +563,60 @@ def test_auto_tournament_regression_lower_is_better(tmp_path: Path) -> None:
     assert summary.completed_trials == 3
     scores = [t.mean_score for t in summary.leaderboard if t.mean_score is not None]
     assert scores == sorted(scores)  # ascending (lowest RMSE is rank #1)
+
+
+def test_v1_polish_large_svm_integer_coercion_and_job_persistence(tmp_path: Path) -> None:
+    from sklearn.calibration import CalibratedClassifierCV
+    from sklearn.svm import LinearSVR
+
+    from forgeml.progress import RunProgressRegistry
+    from forgeml.serving.app import validate_payload_against_schema
+    from forgeml.trainers.tabular_trainer import build_tabular_estimator
+
+    # 1. SVM auto-switches to fast linear SVM above 15,000 rows
+    cfg_clf = RunConfig(
+        run_id="svm_big_clf",
+        model_id="svm_big_clf",
+        adapter="svm",
+        task_type="classification",
+        dataset=DatasetConfig(path="dummy.csv", target_column="y"),
+    )
+    est_clf = build_tabular_estimator(cfg_clf, n_classes=2, device="cpu", n_rows=20_000)
+    assert isinstance(est_clf, CalibratedClassifierCV)
+
+    cfg_reg = RunConfig(
+        run_id="svm_big_reg",
+        model_id="svm_big_reg",
+        adapter="svm",
+        task_type="regression",
+        dataset=DatasetConfig(path="dummy.csv", target_column="y"),
+    )
+    est_reg = build_tabular_estimator(cfg_reg, n_classes=None, device="cpu", n_rows=20_000)
+    assert isinstance(est_reg, LinearSVR)
+
+    # 2. Serving schema accepts exact whole-number float (1.0 -> 1) but still rejects 1.5 / NaN
+    schema = {
+        "properties": {"count": {"type": "integer"}, "score": {"type": "number"}},
+        "required": ["count", "score"],
+        "additionalProperties": False,
+    }
+    good_payload: dict[str, object] = {"count": 3.0, "score": 0.95}
+    assert validate_payload_against_schema(good_payload, schema) == []
+    assert good_payload["count"] == 3 and isinstance(good_payload["count"], int)
+
+    assert len(validate_payload_against_schema({"count": 3.5, "score": 0.95}, schema)) == 1
+    assert len(validate_payload_against_schema({"count": 3, "score": float("nan")}, schema)) == 1
+
+    # 3. Persistent Live Monitor job history survives registry restarts
+    hist_file = tmp_path / "jobs_history.json"
+    reg1 = RunProgressRegistry(history_path=hist_file)
+    j_done = reg1.create(run_id="r_done", model_id="m1", adapter="catboost")
+    j_done.complete({"status": "promoted", "promoted": True})
+    j_zombie = reg1.create(run_id="r_zombie", model_id="m2", adapter="xgboost")
+    j_zombie.start_stage(2, "Training...")
+    reg1.persist()
+
+    reg2 = RunProgressRegistry(history_path=hist_file)
+    jobs = {j["run_id"]: j for j in reg2.list_jobs()}
+    assert jobs["r_done"]["status"] == "promoted"
+    assert jobs["r_zombie"]["status"] == "interrupted"

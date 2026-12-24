@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -113,16 +114,22 @@ def validate_payload_against_schema(
             continue
 
         if expected_type == "number":
-            if isinstance(val, bool) or not isinstance(val, (int, float)):
+            if (
+                isinstance(val, bool)
+                or not isinstance(val, (int, float))
+                or not math.isfinite(float(val))
+            ):
                 errors.append(
                     {
                         "loc": ["body", key],
-                        "msg": f"Field '{key}' must be a number, got {type(val).__name__}.",
+                        "msg": f"Field '{key}' must be a finite number, got {type(val).__name__}.",
                         "type": "float_parsing",
                     }
                 )
         elif expected_type == "integer":
-            if isinstance(val, bool) or not isinstance(val, int):
+            if isinstance(val, float) and math.isfinite(val) and val.is_integer():
+                payload[key] = int(val)
+            elif isinstance(val, bool) or not isinstance(val, int):
                 errors.append(
                     {
                         "loc": ["body", key],

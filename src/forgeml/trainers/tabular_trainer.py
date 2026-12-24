@@ -17,6 +17,7 @@ from typing import Any
 import joblib
 import numpy as np
 import pandas as pd
+from sklearn.calibration import CalibratedClassifierCV
 from sklearn.ensemble import (
     ExtraTreesClassifier,
     ExtraTreesRegressor,
@@ -44,7 +45,7 @@ from sklearn.neighbors import KNeighborsClassifier, KNeighborsRegressor
 from sklearn.neural_network import MLPClassifier, MLPRegressor
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import LabelEncoder, MultiLabelBinarizer, label_binarize
-from sklearn.svm import SVC, SVR
+from sklearn.svm import SVC, SVR, LinearSVC, LinearSVR
 from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor
 
 from forgeml.config import RunConfig
@@ -300,6 +301,7 @@ def build_tabular_estimator(
     device: str,
     live_label: str = "Boosting round",
     record_curve: bool = True,
+    n_rows: int | None = None,
 ) -> Any:
     """Instantiate the configured tabular estimator for the requested task type."""
     canon = canonical_adapter_name(config.adapter)
@@ -335,6 +337,18 @@ def build_tabular_estimator(
         return MultiOutputClassifier(base_clf) if is_multilabel else base_clf
 
     if canon == "svm":
+        force_rbf = bool(hp.pop("force_rbf", False))
+        use_linear_svm = n_rows is not None and n_rows > 15_000 and not force_rbf
+        if use_linear_svm:
+            if is_reg:
+                return LinearSVR(
+                    **_filter_kwargs(LinearSVR, {"random_state": seed, "max_iter": 2000, **hp})
+                )
+            base_lsvc = LinearSVC(
+                **_filter_kwargs(LinearSVC, {"random_state": seed, "max_iter": 2000, **hp})
+            )
+            cal = CalibratedClassifierCV(base_lsvc, cv=3)
+            return MultiOutputClassifier(cal) if is_multilabel else cal
         if is_reg:
             return SVR(**_filter_kwargs(SVR, hp))
         base_clf = SVC(**_filter_kwargs(SVC, {"probability": True, "random_state": seed, **hp}))
@@ -669,6 +683,8 @@ class TabularTrainer(BaseTrainer):
             factory_kwargs["live_label"] = live_label
         if "record_curve" in factory_sig.parameters:
             factory_kwargs["record_curve"] = record_curve
+        if "n_rows" in factory_sig.parameters:
+            factory_kwargs["n_rows"] = len(X_train)
         estimator = self._estimator_factory(self.config, **factory_kwargs)
 
         fit_kwargs: dict[str, Any] = {}

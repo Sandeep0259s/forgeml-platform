@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
+import json
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 _ACTIVE_TRACKER: contextvars.ContextVar[RunProgress | None] = contextvars.ContextVar(
@@ -88,6 +92,8 @@ class RunProgress:
     saved_path: str | None = None
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _version: int = field(default=0, repr=False)
+    _on_persist: Callable[[], None] | None = field(default=None, repr=False)
+    _fixed_elapsed_sec: float | None = field(default=None, repr=False)
 
     def _touch(self) -> None:
         self._version += 1
@@ -190,6 +196,9 @@ class RunProgress:
                 }
             )
             self._touch()
+        if self._on_persist is not None:
+            with contextlib.suppress(Exception):
+                self._on_persist()
 
     def fail(self, error_msg: str) -> None:
         with self._lock:
@@ -205,11 +214,19 @@ class RunProgress:
             self.stage_detail = f"Failed: {error_msg}"
             self.logs.append({"time": _clock_hms(), "level": "error", "message": error_msg})
             self._touch()
+        if self._on_persist is not None:
+            with contextlib.suppress(Exception):
+                self._on_persist()
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
-            end_mono = self.finished_mono if self.finished_mono is not None else time.monotonic()
-            elapsed = round(max(end_mono - self.started_mono, 0.0), 2)
+            if self._fixed_elapsed_sec is not None:
+                elapsed = self._fixed_elapsed_sec
+            else:
+                end_mono = (
+                    self.finished_mono if self.finished_mono is not None else time.monotonic()
+                )
+                elapsed = round(max(end_mono - self.started_mono, 0.0), 2)
             eta_sec: float | None = None
             if self.status == "running" and 5.0 < self.progress_pct < 99.0:
                 eta_sec = round(elapsed * (100.0 - self.progress_pct) / self.progress_pct, 1)
@@ -237,25 +254,100 @@ class RunProgress:
                 "version": self._version,
             }
 
+    @classmethod
+    def from_snapshot(cls, snap: dict[str, Any]) -> RunProgress:
+        """Reconstruct a historical RunProgress entry from a persisted JSON snapshot."""
+        status_val = str(snap.get("status", "completed"))
+        if status_val in {"running", "queued"}:
+            status_val = "interrupted"
+        stages = [
+            StageProgress(
+                stage=int(s.get("stage", idx)),
+                name=str(s.get("name", STAGE_NAMES.get(idx, f"Stage {idx}"))),
+                status="failed"
+                if s.get("status") == "running" and status_val == "interrupted"
+                else str(s.get("status", "pending")),
+                message=str(s.get("message", "")),
+                duration_sec=s.get("duration_sec"),
+            )
+            for idx, s in enumerate(snap.get("stages") or [], start=1)
+        ] or [StageProgress(i, STAGE_NAMES[i]) for i in (1, 2, 3, 4)]
+
+        return cls(
+            job_id=str(snap["job_id"]),
+            run_id=str(snap.get("run_id", "")),
+            model_id=str(snap.get("model_id", "")),
+            adapter=str(snap.get("adapter", "")),
+            status=status_val,
+            current_stage=int(snap.get("current_stage", 0)),
+            progress_pct=float(snap.get("progress_pct", 0.0)),
+            current_step=int(snap.get("current_step", 0)),
+            total_steps=int(snap.get("total_steps", 0)),
+            stage_detail=str(snap.get("stage_detail", "")),
+            created_at=str(snap.get("created_at", _now_iso())),
+            stages=stages,
+            live_loss=list(snap.get("live_loss") or []),
+            live_metrics=dict(snap.get("live_metrics") or {}),
+            logs=list(snap.get("logs") or []),
+            result=snap.get("result"),
+            error=snap.get("error"),
+            saved_path=snap.get("saved_path"),
+            _version=int(snap.get("version", 1)),
+            _fixed_elapsed_sec=float(snap.get("elapsed_sec", 0.0)),
+        )
+
 
 class RunProgressRegistry:
-    """In-memory registry of active and recent pipeline jobs for SSE streaming."""
+    """Thread-safe registry of active and persisted pipeline jobs for SSE streaming."""
 
-    def __init__(self, max_jobs: int = 30) -> None:
+    def __init__(self, max_jobs: int = 50, history_path: str | Path | None = None) -> None:
         self._jobs: dict[str, RunProgress] = {}
         self._order: list[str] = []
         self._lock = threading.Lock()
         self._max_jobs = max_jobs
+        self._history_path = Path(history_path) if history_path is not None else None
+        if self._history_path is not None:
+            self._load_history()
+
+    def _load_history(self) -> None:
+        if self._history_path is None or not self._history_path.exists():
+            return
+        with contextlib.suppress(Exception):
+            raw = json.loads(self._history_path.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                for item in raw[: self._max_jobs]:
+                    if isinstance(item, dict) and "job_id" in item:
+                        prog = RunProgress.from_snapshot(item)
+                        self._jobs[prog.job_id] = prog
+                        self._order.append(prog.job_id)
+
+    def persist(self) -> None:
+        if self._history_path is None:
+            return
+        with self._lock:
+            snaps = [self._jobs[jid].snapshot() for jid in self._order if jid in self._jobs]
+        with contextlib.suppress(Exception):
+            self._history_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._history_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(snaps, indent=2, default=str), encoding="utf-8")
+            tmp.replace(self._history_path)
 
     def create(self, *, run_id: str, model_id: str, adapter: str) -> RunProgress:
         job_id = uuid.uuid4().hex[:12]
-        prog = RunProgress(job_id=job_id, run_id=run_id, model_id=model_id, adapter=adapter)
+        prog = RunProgress(
+            job_id=job_id,
+            run_id=run_id,
+            model_id=model_id,
+            adapter=adapter,
+            _on_persist=self.persist if self._history_path is not None else None,
+        )
         with self._lock:
             self._jobs[job_id] = prog
             self._order.insert(0, job_id)
             while len(self._order) > self._max_jobs:
                 old = self._order.pop()
                 self._jobs.pop(old, None)
+        self.persist()
         return prog
 
     def get(self, job_id: str) -> RunProgress | None:
