@@ -6,6 +6,8 @@ import contextlib
 import importlib
 import inspect
 import json
+import os
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -410,7 +412,12 @@ def build_tabular_estimator(
                 "lightgbm is required for 'lightgbm'. Install via: pip install -e '.[tabular]'"
             ) from exc
         hp.setdefault("random_state", seed)
-        hp.setdefault("n_jobs", -1)
+        default_lgb_jobs = (
+            1
+            if threading.current_thread() is not threading.main_thread()
+            else min(4, os.cpu_count() or 4)
+        )
+        hp.setdefault("n_jobs", default_lgb_jobs)
         hp.setdefault("verbose", -1)
         if is_reg:
             return lgb.LGBMRegressor(**hp)
@@ -666,17 +673,23 @@ class TabularTrainer(BaseTrainer):
 
         fit_kwargs: dict[str, Any] = {}
         fit_sig = inspect.signature(estimator.fit)
-        if (
-            "eval_set" in fit_sig.parameters
-            and self.config.task_type != "multilabel_classification"
-        ):
-            eval_set: list[tuple[Any, np.ndarray]] = [(X_train_t, y_train)]
-            if X_val is not None and y_val is not None:
-                X_val_t = feat_pipe.transform(X_val)
-                eval_set.append((X_val_t, y_val))
-            fit_kwargs["eval_set"] = eval_set
-            if "verbose" in fit_sig.parameters:
-                fit_kwargs["verbose"] = False
+        if self.config.task_type != "multilabel_classification":
+            if "eval_X" in fit_sig.parameters and "eval_y" in fit_sig.parameters:
+                if X_val is not None and y_val is not None:
+                    X_val_t = feat_pipe.transform(X_val)
+                    fit_kwargs["eval_X"] = (X_train_t, X_val_t)
+                    fit_kwargs["eval_y"] = (y_train, y_val)
+                else:
+                    fit_kwargs["eval_X"] = (X_train_t,)
+                    fit_kwargs["eval_y"] = (y_train,)
+            elif "eval_set" in fit_sig.parameters:
+                eval_set: list[tuple[Any, np.ndarray]] = [(X_train_t, y_train)]
+                if X_val is not None and y_val is not None:
+                    X_val_t = feat_pipe.transform(X_val)
+                    eval_set.append((X_val_t, y_val))
+                fit_kwargs["eval_set"] = eval_set
+                if "verbose" in fit_sig.parameters:
+                    fit_kwargs["verbose"] = False
 
         estimator.fit(X_train_t, y_train, **fit_kwargs)
         # Strip transient live-progress callbacks so exported model.joblib stays cleanly picklable

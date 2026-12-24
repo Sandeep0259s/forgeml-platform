@@ -455,6 +455,8 @@ def create_studio_router(
             output: list[dict[str, Any]] = []
             for exp in sorted(exps, key=lambda x: x.name):
                 runs = client.search_runs([exp.experiment_id], max_results=200)
+                if exp.name == "Default" and not runs:
+                    continue
                 output.append(
                     {
                         "experiment_id": exp.experiment_id,
