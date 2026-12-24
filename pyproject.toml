@@ -56,6 +56,13 @@ data = [
 embeddings = [
     "sentence-transformers>=3.0",
 ]
+vision = [
+    "timm>=1.0",
+    "pillow>=10.0",
+]
+retrieval = [
+    "faiss-cpu>=1.8",
+]
 
 [project.scripts]
 forgeml = "forgeml.cli:app"

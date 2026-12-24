@@ -30,6 +30,7 @@ from forgeml.progress import (
     reset_active_progress,
     set_active_progress,
 )
+from forgeml.retrieval import RetrievalConfig, build_candidate_pairs
 from forgeml.serving.app import ModelBundleStore
 from forgeml.tournament import TournamentRequest, run_auto_tournament
 from forgeml.trainers.registry import list_adapters
@@ -358,6 +359,15 @@ def create_studio_router(
             "yaml": yaml_text,
             "status": tracker.status,
         }
+
+    @router.post("/retrieval/build-pairs")
+    def api_retrieval_build_pairs(req: RetrievalConfig) -> dict[str, Any]:
+        """Run generic Stage-0 Blocking & Pairwise Featurization (TF-IDF, BM25, FAISS, Hybrid)."""
+        try:
+            _, summary = build_candidate_pairs(req)
+        except Exception as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        return summary.model_dump(mode="json")
 
     @router.post("/tournament/start")
     def api_start_tournament(req: TournamentRequest) -> dict[str, Any]:

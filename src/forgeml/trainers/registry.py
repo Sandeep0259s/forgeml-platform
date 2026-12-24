@@ -71,10 +71,12 @@ def ensure_builtins_registered() -> None:
     global _BUILTINS_LOADED
     if not _BUILTINS_LOADED:
         # Lazy imports avoid pulling heavy optional ML deps (xgboost/torch) at import time
+        import forgeml.trainers.multimodal_trainer  # noqa: F401
         import forgeml.trainers.qlora_trainer  # noqa: F401
         import forgeml.trainers.ranking_trainer  # noqa: F401
         import forgeml.trainers.tabular_trainer  # noqa: F401
         import forgeml.trainers.unsupervised_trainer  # noqa: F401
+        import forgeml.trainers.vision_trainer  # noqa: F401
         import forgeml.trainers.xgboost_trainer  # noqa: F401
 
         _BUILTINS_LOADED = True

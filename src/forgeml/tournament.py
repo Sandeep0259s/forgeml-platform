@@ -32,6 +32,7 @@ from forgeml.config import (
     MLflowConfig,
     RunConfig,
     RunMetadata,
+    TableJoinConfig,
     TaskType,
 )
 from forgeml.data.clean import (
@@ -41,6 +42,7 @@ from forgeml.data.clean import (
     is_remote_uri,
     load_dataframe,
 )
+from forgeml.data.relational import apply_relational_joins
 from forgeml.progress import (
     RunProgress,
     get_active_progress,
@@ -85,6 +87,7 @@ class TournamentRequest(BaseModel):
     group_column: str | None = None
     time_column: str | None = None
     entity_id_column: str | None = None
+    joins: list[TableJoinConfig] = Field(default_factory=list)
     max_rows: int | None = Field(default=None, ge=10)
     models: list[str] = Field(default_factory=lambda: ["all"])
     custom_models: list[CustomModelEntry] = Field(default_factory=list)
@@ -348,6 +351,8 @@ def run_auto_tournament(
                 ignore_index=True,
             )
         )
+    if req.joins:
+        raw_df, _ = apply_relational_joins(raw_df, req.joins)
     cleaned_df, clean_prev = apply_stage1_cleaning(
         raw_df,
         cleaning=req.cleaning,
@@ -596,6 +601,7 @@ def run_auto_tournament(
                 group_column=req.group_column,
                 time_column=req.time_column,
                 entity_id_column=req.entity_id_column,
+                joins=req.joins,
                 max_rows=req.max_rows,
                 split_strategy=(
                     "time_series_split"

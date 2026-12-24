@@ -526,6 +526,9 @@
                 <option value="learning_to_rank">learning_to_rank (NDCG / MRR)</option>
                 <option value="text_generation">text_generation</option>
                 <option value="image_classification">image_classification</option>
+                <option value="image_regression">image_regression</option>
+                <option value="multimodal_classification">multimodal_classification</option>
+                <option value="multimodal_regression">multimodal_regression</option>
               </select>
             </div>
           </div>
@@ -1420,9 +1423,10 @@ async function populateWizardAdapters() {
     <optgroup label="Custom &amp; Extensible">
       <option value="custom">Custom Estimator (any sklearn class_path)</option>
     </optgroup>
-    <optgroup label="LLM &amp; Vision">
+    <optgroup label="LLM, Vision &amp; Multimodal">
       <option value="qlora_sft">qlora_sft (Small LLM QLoRA 4-bit)</option>
-      <option value="timm_vision">timm_vision (Vision v2)</option>
+      <option value="timm_vision">timm_vision (Vision CNN/ViT + Saliency)</option>
+      <option value="multimodal_fusion">multimodal_fusion (Tabular + Text + Image)</option>
     </optgroup>`;
   if ([...sel.options].some(o => o.value === prev)) sel.value = prev;
   else sel.value = 'xgboost';

@@ -13,7 +13,7 @@
 ## v2 — Universal Predictive ML, Cloud Portability & Multi-Challenge Gauntlet
 *Goal: Solve any real-world non-generative ML problem directly from ForgeML YAML/UI without bespoke glue code, packaged for both local GPUs and cloud/containerized deployment.*
 
-### v2.1 — Rich Data, Free-Text/Multilingual, Time-Series Causality & Out-of-Core Engine
+### v2.1 — Rich Data, Free-Text/Multilingual, Time-Series Causality & Out-of-Core Engine ✅ Completed
 1. **Native Free-Text & Multilingual Embedding Columns (`features.py`):**
    - Auto-detect free-text columns (high cardinality + multi-word strings) during profiling.
    - Train-only bundled text featurizers: **TF-IDF (word + char n-grams + TruncatedSVD)** (fast, CPU-safe) and optional **GPU Sentence-Transformers / multilingual embeddings** (English, Hindi, Tamil, French, etc.).
@@ -23,7 +23,7 @@
 3. **Out-of-Core / Beyond-RAM Data Engine (10M–100M+ Rows):**
    - Columnar **DuckDB / Polars / Parquet** ingestion & streaming sampling (plus remote `http://` / `s3://` / `hf://` dataset paths) so multi-GB tables run cleanly within 32 GB RAM.
 
-### v2.2 — Decision Quality & New Predictive Task Families
+### v2.2 — Decision Quality & New Predictive Task Families ✅ Completed
 4. **Asymmetric Costs, Custom Metrics, Calibration & Threshold Tuning:**
    - First-class **$F_\beta$ ($F_{0.5}$, $F_2$), SMAPE, Recall@X%FPR, and custom cost/profit matrices** in evaluation, Auto-Tournament, and promotion gates.
    - Automatic **Platt / Isotonic probability calibration** and **OOF decision-threshold optimization** stored directly in the promoted `prod/` bundle.
@@ -34,7 +34,7 @@
 7. **Learning-to-Rank (`learning_to_rank`):**
    - Pairwise/listwise ranking trainers (`XGBRanker`, `LGBMRanker`, `CatBoost YetiRank`) optimizing **`NDCG@K`, `MRR`, `MAP@K`, `Recall@K`**.
 
-### v2.3 — Multi-Table Relational, Two-Stage Retrieval & Vision/Multimodal
+### v2.3 — Multi-Table Relational, Two-Stage Retrieval & Vision/Multimodal ✅ Completed
 8. **Declarative Multi-Table Joins & Generic Two-Stage `Retrieve → Rerank` Pipelines:**
    - YAML-configured DuckDB multi-table joins & group/temporal aggregations (fraud, EHR, e-commerce).
    - Reusable **Stage 0 Blocking / Candidate Generation** (**FAISS ANN + BM25 / TF-IDF hybrid retrieval** + pairwise similarity featurizer) feeding directly into tabular/ranking trainers.

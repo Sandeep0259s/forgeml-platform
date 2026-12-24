@@ -19,8 +19,10 @@ from pydantic import BaseModel, Field
 from forgeml.config import (
     ANOMALY_ADAPTERS,
     CLUSTERING_ADAPTERS,
+    MULTIMODAL_ADAPTERS,
     RANKING_ADAPTERS,
     TABULAR_ADAPTERS,
+    VISION_ADAPTERS,
 )
 from forgeml.trainers.tabular_trainer import score_ood_record
 
@@ -384,6 +386,55 @@ def _predict_single(bundle: LoadedModelBundle, payload: dict[str, Any]) -> Predi
             confidence=confidence,
             model_version=model_version,
             task_type=task_type,
+            ood_score=ood_score if bundle.artifact.get("ood_profile") else None,
+            ood_warnings=ood_warnings,
+        )
+
+    if adapter in VISION_ADAPTERS + MULTIMODAL_ADAPTERS:
+        if bundle.artifact is None:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Model artifact missing for '{bundle.model_id}'.",
+            )
+        pipeline = bundle.artifact["pipeline"]
+        label_encoder = bundle.artifact.get("label_encoder")
+        feature_cols = bundle.artifact["feature_columns"]
+        ood_score, ood_warnings = score_ood_record(payload, bundle.artifact.get("ood_profile"))
+        df = pd.DataFrame([{col: payload.get(col) for col in feature_cols}])
+        is_reg = task_type in {"regression", "image_regression", "multimodal_regression"}
+        raw_pred = pipeline.predict(df)[0]
+        probabilities = None
+        confidence = None
+        if is_reg:
+            prediction = round(float(raw_pred), 6)
+        else:
+            if label_encoder is not None:
+                prediction = label_encoder.inverse_transform([raw_pred])[0]
+                if hasattr(prediction, "item"):
+                    prediction = prediction.item()
+                class_labels = [str(c) for c in label_encoder.classes_]
+            else:
+                prediction = raw_pred.item() if hasattr(raw_pred, "item") else raw_pred
+                class_labels = None
+            if hasattr(pipeline, "predict_proba"):
+                probs_v = np.asarray(pipeline.predict_proba(df)[0], dtype=float)
+                labels = class_labels or [str(i) for i in range(len(probs_v))]
+                probabilities = {
+                    lbl: round(float(p), 6) for lbl, p in zip(labels, probs_v, strict=False)
+                }
+                confidence = round(float(np.max(probs_v)), 6)
+        heatmap_uri = (
+            f"/models/{bundle.model_id}/plots/gradcam_saliency.png"
+            if (bundle.bundle_dir / "plots" / "gradcam_saliency.png").exists()
+            else None
+        )
+        return PredictionEnvelope(
+            prediction=prediction,
+            probabilities=probabilities,
+            confidence=confidence,
+            model_version=model_version,
+            task_type=task_type,
+            heatmap_uri=heatmap_uri,
             ood_score=ood_score if bundle.artifact.get("ood_profile") else None,
             ood_warnings=ood_warnings,
         )

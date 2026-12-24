@@ -23,6 +23,7 @@ from forgeml.data.clean import (
     load_dataframe,
     split_dataframe,
 )
+from forgeml.data.relational import apply_relational_joins
 
 
 class DataValidationError(ValueError):
@@ -308,6 +309,8 @@ def validate_and_prepare_splits(
             cleaning_summaries[name] = preview.model_dump()
     else:
         raw_df = load_dataframe(discovered["all"], max_rows=ds.max_rows, time_column=ds.time_column)
+        if ds.joins:
+            raw_df, _ = apply_relational_joins(raw_df, ds.joins)
         errors.extend(_validate_required_columns(raw_df, config, "all"))
         if errors:
             raise DataValidationError("; ".join(errors), issues=errors)

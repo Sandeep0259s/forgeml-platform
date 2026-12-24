@@ -41,6 +41,7 @@ mlflow.db
 mlflow.db-journal
 artifacts/
 prod/
+catboost_info/
 
 # OS & editor files
 .DS_Store

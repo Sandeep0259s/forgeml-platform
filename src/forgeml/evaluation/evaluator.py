@@ -22,8 +22,10 @@ from sklearn.preprocessing import label_binarize
 from forgeml.config import (
     ANOMALY_ADAPTERS,
     CLUSTERING_ADAPTERS,
+    MULTIMODAL_ADAPTERS,
     RANKING_ADAPTERS,
     TABULAR_ADAPTERS,
+    VISION_ADAPTERS,
     RunConfig,
 )
 from forgeml.trainers.base import DataBundle
@@ -641,6 +643,53 @@ def evaluate_candidate(
                 fig.savefig(out_p, dpi=120)
                 plt.close(fig)
                 plot_paths["feature_importance"] = str(out_p)
+    elif config.adapter in VISION_ADAPTERS + MULTIMODAL_ADAPTERS and exported_path.is_file():
+        artifact = joblib.load(exported_path)
+        pipeline = artifact["pipeline"]
+        label_encoder = artifact.get("label_encoder")
+        feature_cols = artifact["feature_columns"]
+        img_col = artifact.get("image_column")
+        backbone = str(artifact.get("backbone", "fast_histogram"))
+        target_col = config.dataset.target_column
+        eval_df = data_bundle.splits[eval_split]
+        is_reg = config.task_type in {"regression", "image_regression", "multimodal_regression"}
+        if target_col and target_col in eval_df.columns:
+            X_eval = eval_df[feature_cols]
+            y_true = (
+                eval_df[target_col].to_numpy(dtype=float)
+                if is_reg or label_encoder is None
+                else label_encoder.transform(eval_df[target_col].to_numpy())
+            )
+            classes = label_encoder.classes_.tolist() if label_encoder is not None else None
+            y_pred = pipeline.predict(X_eval)
+            y_proba = None
+            if not is_reg and hasattr(pipeline, "predict_proba"):
+                with contextlib.suppress(Exception):
+                    y_proba = pipeline.predict_proba(X_eval)
+            vis_plots = _generate_tabular_plots(
+                plots_dir=plots_dir,
+                y_true=y_true,
+                y_pred=y_pred,
+                y_proba=y_proba,
+                classes=classes,
+                feature_importance={},
+                task_type="regression" if is_reg else "classification",
+            )
+            plot_paths.update(vis_plots)
+        if img_col and img_col in eval_df.columns and not eval_df.empty:
+            from forgeml.trainers.vision_trainer import generate_saliency_heatmap
+
+            sample_img = (
+                eval_df[img_col].dropna().iloc[0] if eval_df[img_col].notna().any() else None
+            )
+            if sample_img:
+                sal_path = generate_saliency_heatmap(
+                    image_path=sample_img,
+                    output_path=plots_dir / "gradcam_saliency.png",
+                    backbone=backbone,
+                )
+                if sal_path:
+                    plot_paths["gradcam_saliency"] = sal_path
     elif config.adapter == "qlora_sft":
         eval_df = data_bundle.splits[eval_split]
         prompt_col = config.dataset.prompt_column

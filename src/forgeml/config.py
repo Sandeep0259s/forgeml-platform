@@ -18,6 +18,9 @@ TaskType = Literal[
     "learning_to_rank",
     "text_generation",
     "image_classification",
+    "image_regression",
+    "multimodal_classification",
+    "multimodal_regression",
 ]
 SplitStrategy = Literal[
     "train_val_test",
@@ -75,9 +78,38 @@ RANKING_ADAPTERS: tuple[str, ...] = (
     "sklearn_ranker",
 )
 
+VISION_ADAPTERS: tuple[str, ...] = ("timm_vision",)
+
+MULTIMODAL_ADAPTERS: tuple[str, ...] = ("multimodal_fusion",)
+
 ALL_STRUCTURED_ADAPTERS: tuple[str, ...] = (
-    TABULAR_ADAPTERS + ANOMALY_ADAPTERS + CLUSTERING_ADAPTERS + RANKING_ADAPTERS
+    TABULAR_ADAPTERS
+    + ANOMALY_ADAPTERS
+    + CLUSTERING_ADAPTERS
+    + RANKING_ADAPTERS
+    + VISION_ADAPTERS
+    + MULTIMODAL_ADAPTERS
 )
+
+
+class TableJoinConfig(BaseModel):
+    """Declarative relational join (and optional 1-to-many aggregation) for multi-table datasets."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    path: str = Field(..., min_length=1, description="Secondary table path (CSV/TSV/Parquet).")
+    left_on: str = Field(..., min_length=1, description="Join key column in the primary table.")
+    right_on: str = Field(..., min_length=1, description="Join key column in the secondary table.")
+    how: Literal["left", "inner"] = "left"
+    prefix: str | None = Field(
+        default=None, description="Optional prefix added to joined columns to prevent collisions."
+    )
+    aggregations: dict[
+        str, list[Literal["count", "sum", "mean", "min", "max", "std", "nunique"]]
+    ] = Field(
+        default_factory=dict,
+        description="Optional per-column aggregations computed grouped by right_on before joining.",
+    )
 
 
 class DatasetConfig(BaseModel):
@@ -124,6 +156,15 @@ class DatasetConfig(BaseModel):
         default=None,
         min_length=1,
         description="Optional entity/series ID column for grouped panel time-series lags.",
+    )
+    image_column: str | None = Field(
+        default=None,
+        min_length=1,
+        description="Optional column of local image paths for vision/multimodal tasks.",
+    )
+    joins: list[TableJoinConfig] = Field(
+        default_factory=list,
+        description="Optional secondary tables declaratively joined onto the primary table.",
     )
     max_rows: int | None = Field(
         default=None,
