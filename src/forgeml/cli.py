@@ -1,0 +1,226 @@
+"""ForgeML CLI entrypoint."""
+
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+from typing import Annotated
+
+import typer
+
+from forgeml import __version__
+from forgeml.config import load_config
+
+app = typer.Typer(
+    name="forgeml",
+    help="ForgeML: Guided Local MLOps Platform CLI.",
+    no_args_is_help=True,
+)
+
+
+@app.command()
+def version() -> None:
+    """Print the installed ForgeML version."""
+    typer.echo(f"forgeml {__version__}")
+
+
+@app.command("list-adapters")
+def list_adapters_cmd() -> None:
+    """List all registered ForgeML trainer adapters."""
+    from forgeml.trainers.registry import list_adapters
+
+    for name in list_adapters():
+        typer.echo(name)
+
+
+@app.command("validate-config")
+def validate_config(
+    config: Annotated[
+        Path,
+        typer.Option("--config", "-c", help="Path to a ForgeML run YAML config."),
+    ],
+    base: Annotated[
+        Path | None,
+        typer.Option("--base", help="Optional base YAML defaults file."),
+    ] = None,
+) -> None:
+    """Validate a ForgeML run YAML file against the Pydantic schema."""
+    cfg = load_config(config, base_path=base)
+    typer.echo(
+        f"Valid config: run_id={cfg.run_id} model_id={cfg.model_id} "
+        f"adapter={cfg.adapter} task={cfg.task_type} dry_run={cfg.dry_run}"
+    )
+
+
+@app.command()
+def profile(
+    dataset: Annotated[
+        Path,
+        typer.Argument(help="Path to dataset file or directory containing splits."),
+    ],
+    target: Annotated[
+        str | None,
+        typer.Option("--target", "-t", help="Target column name for class-balance checks."),
+    ] = None,
+    group: Annotated[
+        str | None,
+        typer.Option("--group", "-g", help="Entity/patient ID column for leakage checks."),
+    ] = None,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Print the full profile as JSON."),
+    ] = False,
+) -> None:
+    """Inspect a dataset path and report split status, duplicates, and cohort issues."""
+    from forgeml.wizard.profiler import profile_dataset
+
+    report = profile_dataset(dataset, target_column=target, group_column=group)
+    if as_json:
+        typer.echo(report.model_dump_json(indent=2))
+        return
+
+    typer.echo(
+        f"Dataset: {report.dataset_path} ({report.file_format}) | "
+        f"split_status={report.split_status} | rows={report.total_rows} | "
+        f"cols={report.n_columns} | duplicates={report.duplicate_rows}"
+    )
+    if report.issues:
+        typer.echo("Issues:")
+        for issue in report.issues:
+            typer.echo(f"  [{issue.severity.upper()}] {issue.code}: {issue.message}")
+    else:
+        typer.echo("No data quality or split issues detected.")
+
+
+@app.command()
+def run(
+    config: Annotated[
+        Path,
+        typer.Option("--config", "-c", help="Path to a ForgeML run YAML config."),
+    ],
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="Run the pipeline in dry-run mode (logs to MLflow)."),
+    ] = False,
+    base: Annotated[
+        Path | None,
+        typer.Option("--base", help="Optional base YAML defaults file."),
+    ] = None,
+    stop_after_stage: Annotated[
+        int,
+        typer.Option("--stop-after-stage", min=1, max=4, help="Stop after stage 1-4."),
+    ] = 4,
+) -> None:
+    """Execute the ForgeML train-and-promote pipeline from a YAML config."""
+    from pipelines.train_promote_flow import train_promote_flow
+
+    cfg = load_config(config, base_path=base)
+    if dry_run:
+        cfg = cfg.model_copy(update={"dry_run": True})
+
+    result = train_promote_flow(cfg, stop_after_stage=stop_after_stage)
+    typer.echo(
+        f"Run finished: status={result['status']} "
+        f"model_id={result['model_id']} "
+        f"mlflow_run_id={result['mlflow_run_id']} "
+        f"tracking_uri={result['tracking_uri']}"
+    )
+
+
+@app.command()
+def wizard(
+    cli: Annotated[
+        bool,
+        typer.Option(
+            "--cli", help="Run the interactive wizard in the terminal instead of Streamlit."
+        ),
+    ] = False,
+    dataset: Annotated[
+        Path | None,
+        typer.Option("--dataset", "-d", help="Dataset path (enables CLI wizard mode)."),
+    ] = None,
+    adapter: Annotated[
+        str | None,
+        typer.Option(
+            "--adapter",
+            "-a",
+            help="Adapter name (xgboost_clf, lightgbm_clf, qlora_sft, timm_vision).",
+        ),
+    ] = None,
+    task: Annotated[
+        str | None,
+        typer.Option(
+            "--task",
+            help="Task type (classification, regression, text_generation, image_classification).",
+        ),
+    ] = None,
+    target: Annotated[
+        str | None,
+        typer.Option("--target", "-t", help="Target/response column."),
+    ] = None,
+    prompt_col: Annotated[
+        str | None,
+        typer.Option("--prompt-col", help="Prompt column for text_generation."),
+    ] = None,
+    messages_col: Annotated[
+        str | None,
+        typer.Option("--messages-col", help="Messages column for text_generation."),
+    ] = None,
+    group: Annotated[
+        str | None,
+        typer.Option("--group", "-g", help="Group/entity ID column for leakage prevention."),
+    ] = None,
+    model_id: Annotated[
+        str | None,
+        typer.Option("--model-id", "-m", help="Logical model_id for prod/<model_id> isolation."),
+    ] = None,
+    run_id: Annotated[
+        str | None,
+        typer.Option("--run-id", "-r", help="Run ID for compiled YAML filename."),
+    ] = None,
+    vram_gb: Annotated[
+        float,
+        typer.Option("--vram-gb", help="Available GPU VRAM in GB for recommendations."),
+    ] = 12.0,
+    output_dir: Annotated[
+        Path,
+        typer.Option("--output-dir", "-o", help="Directory where compiled run YAML will be saved."),
+    ] = Path("configs/runs"),
+    yes: Annotated[
+        bool,
+        typer.Option("--yes", "-y", help="Accept recommendations without interactive prompts."),
+    ] = False,
+) -> None:
+    """Launch the Guided Setup Wizard (Streamlit UI by default, or --cli for terminal mode)."""
+    from forgeml.wizard.app import launch_streamlit_ui, run_cli_wizard
+
+    use_cli = cli or dataset is not None or yes
+    if not use_cli:
+        if importlib.util.find_spec("streamlit") is not None:
+            exit_code = launch_streamlit_ui()
+            if exit_code != 0:
+                raise typer.Exit(code=exit_code)
+            return
+        typer.echo(
+            "Streamlit is not installed (install with `pip install -e '.[wizard]'`). "
+            "Falling back to CLI wizard mode."
+        )
+
+    run_cli_wizard(
+        dataset_path=str(dataset) if dataset is not None else None,
+        adapter=adapter,  # type: ignore[arg-type]
+        task_type=task,  # type: ignore[arg-type]
+        target_column=target,
+        prompt_column=prompt_col,
+        messages_column=messages_col,
+        group_column=group,
+        model_id=model_id,
+        run_id=run_id,
+        vram_gb=vram_gb,
+        output_dir=output_dir,
+        non_interactive=yes,
+    )
+
+
+if __name__ == "__main__":
+    app()

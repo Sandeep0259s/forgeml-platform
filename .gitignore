@@ -1,0 +1,50 @@
+# Python & environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Data & large binaries (track via DVC .dvc pointers only)
+data/raw/*
+data/processed/*
+data/eval_sets/*
+!data/raw/.gitkeep
+!data/processed/.gitkeep
+!data/eval_sets/.gitkeep
+*.safetensors
+*.gguf
+*.pkl
+*.joblib
+*.onnx
+*.pt
+*.pth
+*.bin
+*.ckpt
+*.h5
+
+# DVC local cache & storage
+.dvc/tmp/
+.dvc/cache/
+.dvc_remote/
+
+# MLflow local tracking & exported artifacts
+mlruns/
+mlartifacts/
+mlflow.db
+mlflow.db-journal
+artifacts/
+prod/
+
+# OS & editor files
+.DS_Store
+.vscode/
+.idea/
+*.swp
+.env

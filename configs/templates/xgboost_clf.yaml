@@ -1,0 +1,41 @@
+# Template configuration for tabular classification with XGBoost
+run_id: template_xgboost_clf
+model_id: tabular_clf_template
+adapter: xgboost_clf
+task_type: classification
+dry_run: false
+seed: 42
+
+dataset:
+  path: data/raw/sample.csv
+  target_column: label
+  group_column: null
+  split_strategy: train_val_test
+  test_size: 0.2
+  val_size: 0.1
+  n_splits: 5
+
+cleaning:
+  drop_duplicates: true
+  missing_strategy: median
+  drop_columns: []
+
+hyperparameters:
+  n_estimators: 300
+  max_depth: 6
+  learning_rate: 0.05
+  subsample: 0.8
+  colsample_bytree: 0.8
+
+evaluation:
+  primary_metric: f1_macro
+  min_improvement: 0.005
+  higher_is_better: true
+
+export:
+  format: onnx
+  bundle_dir: artifacts/bundles
+
+mlflow:
+  tracking_uri: sqlite:///mlflow.db
+  experiment_name: forgeml-tabular

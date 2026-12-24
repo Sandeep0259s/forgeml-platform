@@ -1,0 +1,13 @@
+# ForgeML base defaults (merged with run-specific configs)
+project_name: forgeml
+seed: 42
+mlflow:
+  tracking_uri: sqlite:///mlflow.db
+  experiment_name: forgeml-default
+paths:
+  data_dir: data
+  artifacts_dir: artifacts
+  prod_dir: prod
+hardware:
+  device: auto
+  vram_gb: 12.0

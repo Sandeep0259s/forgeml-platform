@@ -1,0 +1,16 @@
+# Iteration 5 will complete the FastAPI serving image; Iteration 1 skeleton
+FROM python:3.12-slim
+
+WORKDIR /app
+
+RUN pip install --no-cache-dir uv
+
+COPY pyproject.toml README.md ./
+COPY src ./src
+COPY configs ./configs
+
+RUN uv pip install --system ".[serving]"
+
+EXPOSE 8000
+
+CMD ["uvicorn", "forgeml.serving.app:app", "--host", "0.0.0.0", "--port", "8000"]

@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Set up Python
+        run: uv python install 3.12
+
+      - name: Install dependencies (CPU-safe)
+        run: uv sync --extra dev
+
+      - name: Run ruff lint
+        run: uv run ruff check src pipelines tests
+
+      - name: Run ruff format check
+        run: uv run ruff format --check src pipelines tests
+
+      - name: Run CPU-safe unit tests
+        run: uv run pytest

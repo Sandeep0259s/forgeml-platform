@@ -1,0 +1,33 @@
+# Iteration 1 dry-run configuration for skeleton pipeline & MLflow smoke test
+run_id: dry_run_001
+model_id: dry_run_model
+adapter: xgboost_clf
+task_type: classification
+dry_run: true
+seed: 42
+
+dataset:
+  path: data/raw/placeholder.csv
+  target_column: target
+  split_strategy: train_val_test
+
+hyperparameters:
+  n_estimators: 50
+  max_depth: 4
+
+evaluation:
+  primary_metric: f1_macro
+  min_improvement: 0.0
+  higher_is_better: true
+
+export:
+  format: joblib
+  bundle_dir: artifacts/bundles
+
+mlflow:
+  tracking_uri: sqlite:///mlflow.db
+  experiment_name: forgeml-dry-run
+
+metadata:
+  recommended_by: skeleton-template
+  user_overrides: {}

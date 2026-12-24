@@ -1,0 +1,48 @@
+# Template configuration for small LLM QLoRA fine-tuning (RTX 5070 Ti 12 GB VRAM)
+run_id: template_qlora_sft
+model_id: qlora_sft_template
+adapter: qlora_sft
+task_type: text_generation
+dry_run: false
+seed: 42
+
+dataset:
+  path: data/raw/instructions.jsonl
+  prompt_column: prompt
+  target_column: response
+  group_column: null
+  split_strategy: train_val_test
+  test_size: 0.1
+  val_size: 0.1
+  n_splits: 5
+
+cleaning:
+  drop_duplicates: true
+  missing_strategy: drop
+  drop_columns: []
+
+hyperparameters:
+  base_model: Qwen/Qwen2.5-1.5B-Instruct
+  load_in_4bit: true
+  lora_r: 16
+  lora_alpha: 32
+  lora_dropout: 0.05
+  max_seq_length: 1024
+  per_device_train_batch_size: 2
+  gradient_accumulation_steps: 4
+  learning_rate: 0.0002
+  num_train_epochs: 3
+  gradient_checkpointing: true
+
+evaluation:
+  primary_metric: eval_loss
+  min_improvement: 0.01
+  higher_is_better: false
+
+export:
+  format: gguf
+  bundle_dir: artifacts/bundles
+
+mlflow:
+  tracking_uri: sqlite:///mlflow.db
+  experiment_name: forgeml-llm
