@@ -414,13 +414,17 @@ class UnsupervisedTrainer(BaseTrainer):
                 if pd.api.types.is_numeric_dtype(raw_y):
                     y_true = (raw_y.to_numpy(dtype=float) > 0).astype(int)
                 else:
-                    y_true = (
-                        raw_y.astype(str)
-                        .str.lower()
-                        .isin({"1", "true", "anomaly", "outlier", "fraud", "attack", "yes"})
-                        .astype(int)
-                        .to_numpy()
-                    )
+                    lower = raw_y.astype(str).str.lower()
+                    pos_kw = {"1", "true", "anomaly", "outlier", "fraud", "attack", "yes"}
+                    neg_kw = {"0", "false", "normal", "healthy", "benign", "no"}
+                    if lower.isin(pos_kw).any():
+                        y_true = lower.isin(pos_kw).astype(int).to_numpy()
+                    elif lower.isin(neg_kw).any():
+                        y_true = (~lower.isin(neg_kw)).astype(int).to_numpy()
+                    else:
+                        vc = lower.value_counts()
+                        minority = vc.index[-1] if len(vc) >= 2 else None
+                        y_true = (lower == minority).astype(int).to_numpy() if minority else None
             return compute_anomaly_metrics(raw_preds=raw_preds, scores=scores, y_true=y_true)
 
         # Clustering
