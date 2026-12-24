@@ -346,6 +346,9 @@
       <button class="nav-item" data-view="wizard" onclick="switchView('wizard')">
         <span class="nav-icon">&#9881;</span> Guided Setup Wizard
       </button>
+      <button class="nav-item" data-view="tournament" onclick="switchView('tournament')">
+        <span class="nav-icon">&#9876;</span> Auto-Tournament
+      </button>
       <button class="nav-item" data-view="monitor" onclick="switchView('monitor')">
         <span class="nav-icon">&#9889;</span> Live Monitor
         <span id="nav-live-badge" class="live-badge hidden"><span class="pulse"></span>LIVE</span>
@@ -507,23 +510,34 @@
               <input type="text" id="wiz-dataset-path" placeholder="data/raw/heart_disease_cleveland.csv" />
             </div>
             <div>
-              <label class="field-label">Model Adapter</label>
+              <label class="field-label">Model Adapter (12 Built-ins + Custom + LLM)</label>
               <select id="wiz-adapter" onchange="onAdapterChange()">
-                <option value="xgboost_clf">xgboost_clf (Tabular)</option>
-                <option value="lightgbm_clf">lightgbm_clf (Tabular v2)</option>
-                <option value="qlora_sft">qlora_sft (Small LLM)</option>
-                <option value="timm_vision">timm_vision (Vision v2)</option>
+                <option value="xgboost">XGBoost (Gradient Boosting)</option>
               </select>
             </div>
             <div>
               <label class="field-label">Task Type</label>
-              <select id="wiz-task">
-                <option value="classification">classification</option>
+              <select id="wiz-task" onchange="onWizardTaskChange()">
+                <option value="classification">classification (Binary / Multiclass)</option>
+                <option value="multilabel_classification">multilabel_classification</option>
                 <option value="regression">regression</option>
                 <option value="text_generation">text_generation</option>
                 <option value="image_classification">image_classification</option>
               </select>
             </div>
+          </div>
+          <div id="wiz-multilabel-row" class="grid-2 hidden" style="margin-top:12px;">
+            <div>
+              <label class="field-label">Multi-Label Target Columns (optional comma-separated, else uses single delimited Target Column)</label>
+              <input type="text" id="wiz-target-cols" placeholder="e.g. label_a, label_b, label_c" />
+            </div>
+            <div>
+              <label class="field-label">Label Delimiter (when using single Target Column)</label>
+              <input type="text" id="wiz-label-delim" value="," />
+            </div>
+          </div>
+          <div id="wiz-custom-hint" class="alert alert-blue hidden" style="margin-top:12px; margin-bottom:0;">
+            <strong>Custom Model Adapter:</strong> Specify any scikit-learn compatible estimator in the Hyperparameters JSON box below using <code>{"class_path": "sklearn.ensemble.AdaBoostClassifier", "params": {"n_estimators": 100}}</code>, or drop a <code>BaseTrainer</code> subclass into <code>custom_adapters/*.py</code>.
           </div>
           <div class="grid-4" style="margin-top:12px;">
             <div>
@@ -553,8 +567,9 @@
           <!-- KPIs -->
           <div class="grid-5" id="wiz-kpis" style="margin-bottom:14px;"></div>
 
-          <!-- Preprocessing Verdict + Issues -->
+          <!-- Preprocessing Verdict + Feature Audit + Issues -->
           <div id="wiz-prep-verdict"></div>
+          <div id="wiz-feature-audit"></div>
           <div id="wiz-issues"></div>
 
           <!-- Schema + Target Distribution -->
@@ -658,6 +673,79 @@
             </div>
           </div>
 
+          <!-- Feature Engineering & Feature Selection (Zero-Leakage) -->
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3 class="card-title">3B. Feature Engineering &amp; Feature Selection (Train-Only, Zero Leakage)</h3>
+                <div class="card-sub">Every scaler, skew transform, encoder, collinearity filter, and selector is fit strictly on training folds and bundled into the serving pipeline.</div>
+              </div>
+            </div>
+            <div class="grid-4">
+              <div>
+                <label class="field-label">Numeric Scaling</label>
+                <select id="wiz-fe-scaling" onchange="compileWizardYaml(false)">
+                  <option value="auto">auto (scales Linear/SVM/KNN/MLP)</option>
+                  <option value="standard">standard (Z-score)</option>
+                  <option value="robust">robust (median / IQR)</option>
+                  <option value="minmax">minmax (0–1)</option>
+                  <option value="none">none</option>
+                </select>
+              </div>
+              <div>
+                <label class="field-label">Skew Transform</label>
+                <select id="wiz-fe-skew" onchange="compileWizardYaml(false)">
+                  <option value="none">none</option>
+                  <option value="log1p">log1p (non-negative skewed)</option>
+                  <option value="yeo_johnson">yeo_johnson (PowerTransformer)</option>
+                </select>
+              </div>
+              <div>
+                <label class="field-label">Categorical Encoding</label>
+                <select id="wiz-fe-cat" onchange="compileWizardYaml(false)">
+                  <option value="onehot">onehot</option>
+                  <option value="ordinal">ordinal</option>
+                  <option value="frequency">frequency</option>
+                </select>
+              </div>
+              <div>
+                <label class="field-label">Feature Engineering Flags</label>
+                <label class="check-row"><input type="checkbox" id="wiz-fe-datetime" checked onchange="compileWizardYaml(false)" /> Expand datetime features</label>
+                <label class="check-row"><input type="checkbox" id="wiz-fe-miss-ind" onchange="compileWizardYaml(false)" /> Add missingness indicators</label>
+              </div>
+            </div>
+            <div class="grid-5" style="margin-top:12px;">
+              <div>
+                <label class="field-label">Drop Constant Cols</label>
+                <label class="check-row"><input type="checkbox" id="wiz-fs-const" checked onchange="compileWizardYaml(false)" /> Auto-drop constant</label>
+              </div>
+              <div>
+                <label class="field-label">Max Missing Ratio</label>
+                <input type="number" id="wiz-fs-max-miss" step="0.05" min="0.1" max="1.0" value="0.95" onchange="compileWizardYaml(false)" />
+              </div>
+              <div>
+                <label class="field-label">Max Correlation Filter</label>
+                <input type="number" id="wiz-fs-max-corr" step="0.02" min="0.5" max="1.0" value="0.98" onchange="compileWizardYaml(false)" />
+              </div>
+              <div>
+                <label class="field-label">Feature Selection Method</label>
+                <select id="wiz-fs-method" onchange="compileWizardYaml(false)">
+                  <option value="none">none (keep filtered features)</option>
+                  <option value="mutual_info">mutual_info (non-linear MI)</option>
+                  <option value="l1">l1 (L1 / Lasso sparsity)</option>
+                  <option value="model_importance">model_importance (ExtraTrees)</option>
+                </select>
+              </div>
+              <div>
+                <label class="field-label">Top-K / Cum. Imp.</label>
+                <div style="display:flex; gap:6px;">
+                  <input type="number" id="wiz-fs-topk" min="1" placeholder="Top-K" title="Top-K features (optional)" onchange="compileWizardYaml(false)" />
+                  <input type="number" id="wiz-fs-cumimp" step="0.05" min="0.5" max="1.0" value="0.95" title="Cumulative importance threshold" onchange="compileWizardYaml(false)" />
+                </div>
+              </div>
+            </div>
+          </div>
+
           <!-- Hyperparameters & Compiled YAML -->
           <div class="grid-2">
             <div class="card">
@@ -683,6 +771,185 @@
               <pre id="ytab-diff" class="code-box hidden"></pre>
               <pre id="ytab-overrides" class="code-box hidden"></pre>
             </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== VIEW 2A: AUTO-TOURNAMENT ==================== -->
+      <section id="view-tournament" class="hidden">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h3 class="card-title">Auto-Tournament — Fair Multi-Model, Multi-Param &amp; Multi-Split Benchmark</h3>
+              <div class="card-sub">Locks one untouched 20% test holdout, benchmarks all chosen models &amp; presets on identical shared splits, ranks by <code>mean &plusmn; std</code>, and promotes the #1 winner.</div>
+            </div>
+            <button class="btn btn-primary" id="btn-launch-tourney" onclick="launchTournament()">&#9876; Start Auto-Tournament</button>
+          </div>
+
+          <div class="grid-4">
+            <div>
+              <label class="field-label">Quick-pick from data/raw/</label>
+              <select id="trn-dataset-select" onchange="onTournamentDatasetPick()"></select>
+            </div>
+            <div>
+              <label class="field-label">Dataset Path</label>
+              <input type="text" id="trn-dataset-path" placeholder="data/raw/heart_disease_cleveland.csv" />
+            </div>
+            <div>
+              <label class="field-label">Task Type</label>
+              <select id="trn-task" onchange="onTournamentTaskChange()">
+                <option value="classification">classification (Binary / Multiclass)</option>
+                <option value="multilabel_classification">multilabel_classification</option>
+                <option value="regression">regression</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label">Model ID (<code>prod/&lt;model_id&gt;</code>)</label>
+              <input type="text" id="trn-model-id" value="tournament_model" />
+            </div>
+          </div>
+
+          <div class="grid-4" style="margin-top:12px;">
+            <div>
+              <label class="field-label">Target Column <button type="button" class="btn btn-sm" style="padding:1px 6px; margin-left:6px;" onclick="detectTournamentColumns()">Detect Cols</button></label>
+              <input type="text" id="trn-target-col" placeholder="target" list="trn-col-list" />
+              <datalist id="trn-col-list"></datalist>
+            </div>
+            <div>
+              <label class="field-label">Group Column (optional anti-leakage)</label>
+              <input type="text" id="trn-group-col" placeholder="(none)" list="trn-col-list" />
+            </div>
+            <div>
+              <label class="field-label">Search Depth (Hyperparameter Presets)</label>
+              <select id="trn-depth">
+                <option value="fast">fast (1 preset / model)</option>
+                <option value="balanced" selected>balanced (2 presets / model)</option>
+                <option value="thorough">thorough (all presets / model)</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label">Time Budget (min) &amp; Promotion</label>
+              <div style="display:flex; gap:10px; align-items:center;">
+                <input type="number" id="trn-max-min" value="10" min="0.5" max="120" step="0.5" style="width:90px;" />
+                <label class="check-row" style="padding:0;"><input type="checkbox" id="trn-promote" checked /> Auto-promote #1 winner</label>
+              </div>
+            </div>
+          </div>
+
+          <div id="trn-multilabel-row" class="grid-2 hidden" style="margin-top:12px;">
+            <div>
+              <label class="field-label">Multi-Label Target Columns (optional comma-separated)</label>
+              <input type="text" id="trn-target-cols" placeholder="e.g. label_1, label_2, label_3" />
+            </div>
+            <div>
+              <label class="field-label">Label Delimiter</label>
+              <input type="text" id="trn-label-delim" value="," />
+            </div>
+          </div>
+
+          <div id="trn-launch-output" style="margin-top:12px;"></div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3 class="card-title">Models to Benchmark</h3>
+                <div class="card-sub">Automatically filtered to models compatible with the selected task type.</div>
+              </div>
+              <div class="row-actions">
+                <button class="btn btn-sm" onclick="toggleAllTournamentModels(true)">Select All</button>
+                <button class="btn btn-sm" onclick="toggleAllTournamentModels(false)">None</button>
+              </div>
+            </div>
+            <div id="trn-models-grid" class="grid-2" style="gap:6px;"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3 class="card-title">Multi-Split Evaluation &amp; Feature Processing</h3>
+                <div class="card-sub">Every candidate is evaluated on the exact same split pairs for fair comparison.</div>
+              </div>
+            </div>
+            <label class="field-label">Shared Split Schemes</label>
+            <div class="grid-2" style="gap:4px; margin-bottom:12px;">
+              <label class="check-row"><input type="checkbox" class="trn-split-cb" value="cv_5fold" checked /> 5-Fold Cross-Validation (<code>cv_5fold</code>)</label>
+              <label class="check-row"><input type="checkbox" class="trn-split-cb" value="cv_3fold" /> 3-Fold Cross-Validation (<code>cv_3fold</code>)</label>
+              <label class="check-row"><input type="checkbox" class="trn-split-cb" value="holdout_80_20" /> 80 / 20 Holdout (<code>holdout_80_20</code>)</label>
+              <label class="check-row"><input type="checkbox" class="trn-split-cb" value="holdout_70_30" checked /> 70 / 30 Holdout (<code>holdout_70_30</code>)</label>
+              <label class="check-row"><input type="checkbox" class="trn-split-cb" value="train_val_test_70_15_15" /> 70 / 15 / 15 Split (<code>train_val_test_70_15_15</code>)</label>
+            </div>
+            <div class="grid-3">
+              <div>
+                <label class="field-label">Scaling</label>
+                <select id="trn-fe-scaling">
+                  <option value="auto">auto</option>
+                  <option value="standard">standard</option>
+                  <option value="robust">robust</option>
+                  <option value="minmax">minmax</option>
+                  <option value="none">none</option>
+                </select>
+              </div>
+              <div>
+                <label class="field-label">Feature Selection</label>
+                <select id="trn-fs-method">
+                  <option value="none">none</option>
+                  <option value="mutual_info">mutual_info</option>
+                  <option value="l1">l1</option>
+                  <option value="model_importance">model_importance</option>
+                </select>
+              </div>
+              <div>
+                <label class="field-label">Top-K Features</label>
+                <input type="number" id="trn-fs-topk" min="1" placeholder="(all)" />
+              </div>
+            </div>
+            <div class="grid-2" style="margin-top:10px;">
+              <div>
+                <label class="field-label">Primary Metric (blank = auto)</label>
+                <input type="text" id="trn-metric" placeholder="f1_macro / rmse" />
+              </div>
+              <div>
+                <label class="field-label">Max Correlation Filter</label>
+                <input type="number" id="trn-fs-corr" value="0.98" step="0.02" min="0.5" max="1.0" />
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3 class="card-title">Optional: Add External / Custom Model</h3>
+                <div class="card-sub">Test ANY installed sklearn-compatible model alongside built-ins (e.g. <code>sklearn.ensemble.AdaBoostClassifier</code>).</div>
+              </div>
+            </div>
+            <div class="grid-2">
+              <div>
+                <label class="field-label">Custom Model Label</label>
+                <input type="text" id="trn-custom-name" placeholder="e.g. AdaBoost" />
+              </div>
+              <div>
+                <label class="field-label">Python Class Path</label>
+                <input type="text" id="trn-custom-class" placeholder="sklearn.ensemble.AdaBoostClassifier" />
+              </div>
+            </div>
+            <div style="margin-top:8px;">
+              <label class="field-label">Custom Model Params (JSON)</label>
+              <input type="text" id="trn-custom-params" class="mono" value="{}" />
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3 class="card-title">Optional: Custom Hyperparameter Grids (JSON)</h3>
+                <div class="card-sub">Override presets for specific adapters, e.g. <code>{"xgboost": {"learning_rate": [0.03, 0.1], "max_depth": [4, 6]}}</code></div>
+              </div>
+            </div>
+            <textarea id="trn-custom-grids" class="mono" rows="4" placeholder='{"xgboost": {"learning_rate": [0.03, 0.1], "max_depth": [4, 6]}}'></textarea>
           </div>
         </div>
       </section>
@@ -718,6 +985,34 @@
         </div>
 
         <div id="mon-finish-banner"></div>
+
+        <!-- Live Auto-Tournament Leaderboard (auto-shown for tournament jobs) -->
+        <div id="mon-leaderboard-card" class="card hidden">
+          <div class="card-header">
+            <div>
+              <h3 class="card-title">&#127942; Live Auto-Tournament Leaderboard</h3>
+              <div class="card-sub" id="mon-lb-sub">Ranked by mean primary score &plusmn; std across identical shared splits.</div>
+            </div>
+            <span id="mon-lb-best" class="badge badge-green"></span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Rank</th>
+                  <th>Model</th>
+                  <th>Family</th>
+                  <th>Preset / Params</th>
+                  <th>Mean &plusmn; Std</th>
+                  <th>Per-Split Scores</th>
+                  <th>Time (s)</th>
+                  <th>Status</th>
+                </tr>
+              </thead>
+              <tbody id="mon-lb-body"></tbody>
+            </table>
+          </div>
+        </div>
 
         <div class="grid-2">
           <div class="card">
@@ -862,6 +1157,7 @@ let currentProfileData = null;
 let currentServingBundle = null;
 let activeJobId = null;
 let activeEventSource = null;
+let modelCatalogCache = null;
 
 function esc(str) {
   return String(str ?? '').replace(/[&<>"']/g, s => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[s]));
@@ -876,10 +1172,11 @@ function statusBadge(st) {
 function switchView(view) {
   currentView = view;
   document.querySelectorAll('.nav-item[data-view]').forEach(el => el.classList.toggle('active', el.dataset.view === view));
-  ['experiments','wizard','monitor','serving','models'].forEach(v => document.getElementById(`view-${v}`).classList.toggle('hidden', v !== view));
+  ['experiments','wizard','tournament','monitor','serving','models'].forEach(v => document.getElementById(`view-${v}`).classList.toggle('hidden', v !== view));
   const titles = {
     experiments: 'Experiments',
     wizard: 'Guided Setup Wizard',
+    tournament: 'Auto-Tournament',
     monitor: 'Live Training Monitor',
     serving: 'Serving Playground',
     models: 'Production Models (prod/)'
@@ -892,6 +1189,7 @@ function refreshCurrentView() {
   loadHealth();
   if (currentView === 'experiments') loadExperiments();
   else if (currentView === 'wizard') loadWizardDatasets();
+  else if (currentView === 'tournament') loadTournamentView();
   else if (currentView === 'monitor') loadMonitorJobs();
   else if (currentView === 'serving') loadServingModels();
   else if (currentView === 'models') loadRegistry();
@@ -1027,7 +1325,36 @@ function renderLossSvg(trainPts, valPts) {
 }
 
 /* ==================== WIZARD ==================== */
+async function ensureModelCatalog() {
+  if (!modelCatalogCache) {
+    modelCatalogCache = await fetch('/api/models/catalog').then(r => r.json());
+  }
+  return modelCatalogCache;
+}
+
+async function populateWizardAdapters() {
+  const cat = await ensureModelCatalog();
+  const sel = document.getElementById('wiz-adapter');
+  const prev = sel.value || 'xgboost';
+  const tabularOpts = (cat.tabular_models || []).map(m =>
+    `<option value="${esc(m.name)}">${esc(m.display_name)} — ${esc(m.family)}</option>`
+  ).join('');
+  sel.innerHTML = `
+    <optgroup label="Tabular Built-in Models (12 Families)">${tabularOpts}</optgroup>
+    <optgroup label="Custom &amp; Extensible">
+      <option value="custom">Custom Estimator (any sklearn class_path)</option>
+    </optgroup>
+    <optgroup label="LLM &amp; Vision">
+      <option value="qlora_sft">qlora_sft (Small LLM QLoRA 4-bit)</option>
+      <option value="timm_vision">timm_vision (Vision v2)</option>
+    </optgroup>`;
+  if ([...sel.options].some(o => o.value === prev)) sel.value = prev;
+  else sel.value = 'xgboost';
+  onAdapterChange();
+}
+
 async function loadWizardDatasets() {
+  await populateWizardAdapters();
   const data = await fetch('/api/datasets').then(r => r.json());
   const sel = document.getElementById('wiz-dataset-select');
   sel.innerHTML = data.datasets.map(d => `<option value="${esc(d.path)}">${esc(d.name)} (${d.size_kb} KB)</option>`).join('')
@@ -1051,7 +1378,18 @@ function onWizardDatasetPick() {
 
 function onAdapterChange() {
   const ad = document.getElementById('wiz-adapter').value;
-  document.getElementById('wiz-task').value = ad === 'qlora_sft' ? 'text_generation' : (ad === 'timm_vision' ? 'image_classification' : 'classification');
+  document.getElementById('wiz-custom-hint').classList.toggle('hidden', ad !== 'custom');
+  if (ad === 'qlora_sft') document.getElementById('wiz-task').value = 'text_generation';
+  else if (ad === 'timm_vision') document.getElementById('wiz-task').value = 'image_classification';
+  else if (document.getElementById('wiz-task').value === 'text_generation' || document.getElementById('wiz-task').value === 'image_classification') {
+    document.getElementById('wiz-task').value = 'classification';
+  }
+  onWizardTaskChange();
+}
+
+function onWizardTaskChange() {
+  const task = document.getElementById('wiz-task').value;
+  document.getElementById('wiz-multilabel-row').classList.toggle('hidden', task !== 'multilabel_classification');
 }
 
 async function runWizardProfile() {
@@ -1111,6 +1449,20 @@ function renderWizardProfile(data) {
     ? `<div class="alert alert-amber"><strong>Preprocessing Needed:</strong><ul style="margin:6px 0 0 18px;">${prep.reasons.map(r => `<li>${esc(r)}</li>`).join('')}</ul></div>`
     : `<div class="alert alert-green"><strong>Clean Dataset:</strong> No major preprocessing issues detected.</div>`;
 
+  const fa = p.feature_audit;
+  const hiMissEntries = Object.entries((fa && fa.high_missing_columns) || {});
+  const skewEntries = Object.entries((fa && fa.skewed_columns) || {});
+  if (fa && ((fa.constant_columns || []).length || hiMissEntries.length || (fa.high_correlation_pairs || []).length || skewEntries.length)) {
+    const bullets = [];
+    if ((fa.constant_columns || []).length) bullets.push(`Constant/near-zero variance columns (${fa.constant_columns.length}): <code>${esc(fa.constant_columns.join(', '))}</code>`);
+    if (hiMissEntries.length) bullets.push(`High-missing columns (${hiMissEntries.length}): ${hiMissEntries.map(([c, r]) => `<code>${esc(c)} (${(r*100).toFixed(0)}%)</code>`).join(', ')}`);
+    if ((fa.high_correlation_pairs || []).length) bullets.push(`Highly collinear pairs (${fa.high_correlation_pairs.length}): ${fa.high_correlation_pairs.slice(0,5).map(x => `<code>${esc(x.col_a)} ~ ${esc(x.col_b)} (r=${x.corr})</code>`).join(', ')}`);
+    if (skewEntries.length) bullets.push(`Strongly skewed numeric columns (${skewEntries.length}): ${skewEntries.map(([c, s]) => `<code>${esc(c)} (skew=${s})</code>`).join(', ')}`);
+    document.getElementById('wiz-feature-audit').innerHTML = `<div class="alert alert-blue"><strong>Automated Feature Audit:</strong><ul style="margin:6px 0 0 18px;">${bullets.map(b => `<li>${b}</li>`).join('')}</ul></div>`;
+  } else {
+    document.getElementById('wiz-feature-audit').innerHTML = '';
+  }
+
   document.getElementById('wiz-issues').innerHTML = p.issues.map(i => {
     const cls = i.severity === 'error' ? 'alert-red' : (i.severity === 'warning' ? 'alert-amber' : 'alert-blue');
     return `<div class="alert ${cls}"><strong>[${esc(i.severity.toUpperCase())}] ${esc(i.code)}:</strong> ${esc(i.message)}</div>`;
@@ -1141,6 +1493,21 @@ function renderWizardProfile(data) {
   document.getElementById('wiz-min-imp').value = rec.evaluation.min_improvement;
   document.getElementById('wiz-higher-better').checked = !!rec.evaluation.higher_is_better;
   document.getElementById('wiz-export-format').value = rec.export.format;
+  if (rec.feature_engineering) {
+    document.getElementById('wiz-fe-scaling').value = rec.feature_engineering.scaling || 'auto';
+    document.getElementById('wiz-fe-skew').value = rec.feature_engineering.skew_transform || 'none';
+    document.getElementById('wiz-fe-cat').value = rec.feature_engineering.categorical_encoding || 'onehot';
+    document.getElementById('wiz-fe-datetime').checked = rec.feature_engineering.extract_datetime !== false;
+    document.getElementById('wiz-fe-miss-ind').checked = !!rec.feature_engineering.add_missing_indicators;
+  }
+  if (rec.feature_selection) {
+    document.getElementById('wiz-fs-const').checked = rec.feature_selection.drop_constant !== false;
+    document.getElementById('wiz-fs-max-miss').value = rec.feature_selection.max_missing_ratio ?? 0.95;
+    document.getElementById('wiz-fs-max-corr').value = rec.feature_selection.max_correlation ?? 0.98;
+    document.getElementById('wiz-fs-method').value = rec.feature_selection.method || 'none';
+    document.getElementById('wiz-fs-topk').value = rec.feature_selection.top_k || '';
+    document.getElementById('wiz-fs-cumimp').value = rec.feature_selection.cumulative_importance ?? 0.95;
+  }
   document.getElementById('wiz-hparams').value = JSON.stringify(rec.hyperparameters, null, 2);
 
   renderCleaningPreviewTable(data.cleaning_preview);
@@ -1175,6 +1542,9 @@ function collectWizardPayload(save=false) {
   let hparams = {};
   try { hparams = JSON.parse(document.getElementById('wiz-hparams').value || '{}'); }
   catch (e) { throw new Error('Invalid JSON in Hyperparameters box: ' + e.message); }
+  const targetColsRaw = (document.getElementById('wiz-target-cols')?.value || '').trim();
+  const targetCols = targetColsRaw ? targetColsRaw.split(',').map(s => s.trim()).filter(Boolean) : [];
+  const topKRaw = (document.getElementById('wiz-fs-topk')?.value || '').trim();
   return {
     run_id: document.getElementById('wiz-run-id').value.trim(),
     model_id: document.getElementById('wiz-model-id').value.trim(),
@@ -1182,6 +1552,8 @@ function collectWizardPayload(save=false) {
     adapter: document.getElementById('wiz-adapter').value,
     task_type: document.getElementById('wiz-task').value,
     target_column: document.getElementById('wiz-target-col').value || null,
+    target_columns: targetCols,
+    label_delimiter: document.getElementById('wiz-label-delim')?.value || ',',
     group_column: document.getElementById('wiz-group-col').value || null,
     split_strategy: document.getElementById('wiz-split-strategy').value,
     test_size: parseFloat(document.getElementById('wiz-test-size').value),
@@ -1192,6 +1564,21 @@ function collectWizardPayload(save=false) {
       missing_strategy: document.getElementById('wiz-missing-strat').value,
       drop_columns: [],
       clip_outliers_iqr: document.getElementById('wiz-clip-iqr').checked,
+    },
+    feature_engineering: {
+      scaling: document.getElementById('wiz-fe-scaling').value,
+      skew_transform: document.getElementById('wiz-fe-skew').value,
+      categorical_encoding: document.getElementById('wiz-fe-cat').value,
+      extract_datetime: document.getElementById('wiz-fe-datetime').checked,
+      add_missing_indicators: document.getElementById('wiz-fe-miss-ind').checked,
+    },
+    feature_selection: {
+      drop_constant: document.getElementById('wiz-fs-const').checked,
+      max_missing_ratio: parseFloat(document.getElementById('wiz-fs-max-miss').value),
+      max_correlation: parseFloat(document.getElementById('wiz-fs-max-corr').value),
+      method: document.getElementById('wiz-fs-method').value,
+      top_k: topKRaw ? parseInt(topKRaw, 10) : null,
+      cumulative_importance: parseFloat(document.getElementById('wiz-fs-cumimp').value),
     },
     hyperparameters: hparams,
     evaluation: {
@@ -1240,6 +1627,148 @@ async function launchWizardPipeline() {
     activeJobId = data.job_id;
     document.getElementById('nav-live-badge').classList.remove('hidden');
     outEl.innerHTML = `<div class="alert alert-green">Launched job <code>${esc(data.job_id)}</code> — switching to Live Monitor...</div>`;
+    switchView('monitor');
+    connectJobStream(data.job_id);
+  } catch (err) {
+    outEl.innerHTML = `<div class="alert alert-red">${esc(err.message)}</div>`;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+/* ==================== AUTO-TOURNAMENT ==================== */
+async function loadTournamentView() {
+  const data = await fetch('/api/datasets').then(r => r.json());
+  const sel = document.getElementById('trn-dataset-select');
+  sel.innerHTML = data.datasets.map(d => `<option value="${esc(d.path)}">${esc(d.name)} (${d.size_kb} KB)</option>`).join('')
+    + '<option value="">-- Custom path --</option>';
+  if (data.datasets.length && !document.getElementById('trn-dataset-path').value) {
+    const preferred = data.datasets.find(d => d.name.includes('heart_disease')) || data.datasets[0];
+    sel.value = preferred.path;
+    onTournamentDatasetPick();
+  }
+  await onTournamentTaskChange();
+}
+
+function onTournamentDatasetPick() {
+  const val = document.getElementById('trn-dataset-select').value;
+  if (val) {
+    document.getElementById('trn-dataset-path').value = val;
+    const stem = val.split('/').pop().replace(/\.[^.]+$/, '').replace(/[^a-zA-Z0-9._-]/g, '_');
+    document.getElementById('trn-model-id').value = `${stem}_auto`;
+    detectTournamentColumns();
+  }
+}
+
+async function detectTournamentColumns() {
+  const path = document.getElementById('trn-dataset-path').value.trim();
+  if (!path) return;
+  try {
+    const resp = await fetch('/api/profile', {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({ dataset_path: path, adapter: 'xgboost', task_type: document.getElementById('trn-task').value })
+    });
+    if (!resp.ok) return;
+    const data = await resp.json();
+    const cols = (data.profile.columns || []).map(c => c.name);
+    document.getElementById('trn-col-list').innerHTML = cols.map(c => `<option value="${esc(c)}"></option>`).join('');
+    if (cols.length) {
+      document.getElementById('trn-target-col').value = cols[cols.length - 1];
+    }
+    if (data.profile.candidate_group_columns && data.profile.candidate_group_columns.length) {
+      document.getElementById('trn-group-col').value = data.profile.candidate_group_columns[0];
+    }
+  } catch {}
+}
+
+async function onTournamentTaskChange() {
+  const task = document.getElementById('trn-task').value;
+  document.getElementById('trn-multilabel-row').classList.toggle('hidden', task !== 'multilabel_classification');
+  const cat = await fetch(`/api/models/catalog?task_type=${encodeURIComponent(task)}`).then(r => r.json());
+  const models = cat.tabular_models || [];
+  document.getElementById('trn-models-grid').innerHTML = models.map(m => `
+    <label class="check-row" style="background:var(--bg-surface-2); border:1px solid var(--border); border-radius:7px; padding:7px 10px;">
+      <input type="checkbox" class="trn-model-cb" value="${esc(m.name)}" checked />
+      <div>
+        <div style="font-weight:600; font-size:12.5px;">${esc(m.display_name)}</div>
+        <div style="font-size:11px; color:var(--text-muted);">${esc(m.family)} · ${m.presets.length} presets</div>
+      </div>
+    </label>`).join('');
+}
+
+function toggleAllTournamentModels(checked) {
+  document.querySelectorAll('.trn-model-cb').forEach(cb => cb.checked = checked);
+}
+
+async function launchTournament() {
+  const btn = document.getElementById('btn-launch-tourney');
+  const outEl = document.getElementById('trn-launch-output');
+  btn.disabled = true;
+  outEl.innerHTML = '<div class="alert alert-blue"><span class="spinner"></span> Starting Auto-Tournament...</div>';
+  try {
+    const models = [...document.querySelectorAll('.trn-model-cb:checked')].map(cb => cb.value);
+    const splitSchemes = [...document.querySelectorAll('.trn-split-cb:checked')].map(cb => cb.value);
+    if (!splitSchemes.length) throw new Error('Select at least one split scheme.');
+
+    const customModels = [];
+    const cName = document.getElementById('trn-custom-name').value.trim();
+    const cClass = document.getElementById('trn-custom-class').value.trim();
+    if (cClass) {
+      let cParams = {};
+      try { cParams = JSON.parse(document.getElementById('trn-custom-params').value || '{}'); }
+      catch (e) { throw new Error('Invalid Custom Model Params JSON: ' + e.message); }
+      customModels.push({ name: cName || cClass.split('.').pop(), class_path: cClass, params: cParams });
+    }
+    if (!models.length && !customModels.length) throw new Error('Select at least one built-in or custom model.');
+
+    let customParamGrids = {};
+    const gridTxt = document.getElementById('trn-custom-grids').value.trim();
+    if (gridTxt) {
+      try { customParamGrids = JSON.parse(gridTxt); }
+      catch (e) { throw new Error('Invalid Custom Parameter Grids JSON: ' + e.message); }
+    }
+
+    const tColsRaw = (document.getElementById('trn-target-cols').value || '').trim();
+    const targetColumns = tColsRaw ? tColsRaw.split(',').map(s => s.trim()).filter(Boolean) : [];
+    const topKRaw = (document.getElementById('trn-fs-topk').value || '').trim();
+    const metricRaw = document.getElementById('trn-metric').value.trim();
+
+    const payload = {
+      dataset_path: document.getElementById('trn-dataset-path').value.trim(),
+      model_id: document.getElementById('trn-model-id').value.trim(),
+      task_type: document.getElementById('trn-task').value,
+      target_column: document.getElementById('trn-target-col').value.trim() || null,
+      target_columns: targetColumns,
+      label_delimiter: document.getElementById('trn-label-delim').value || ',',
+      group_column: document.getElementById('trn-group-col').value.trim() || null,
+      models,
+      custom_models: customModels,
+      depth: document.getElementById('trn-depth').value,
+      custom_param_grids: customParamGrids,
+      split_schemes: splitSchemes,
+      feature_engineering: {
+        scaling: document.getElementById('trn-fe-scaling').value,
+      },
+      feature_selection: {
+        method: document.getElementById('trn-fs-method').value,
+        top_k: topKRaw ? parseInt(topKRaw, 10) : null,
+        max_correlation: parseFloat(document.getElementById('trn-fs-corr').value),
+      },
+      primary_metric: metricRaw || null,
+      max_minutes: parseFloat(document.getElementById('trn-max-min').value),
+      promote_winner: document.getElementById('trn-promote').checked,
+    };
+
+    const resp = await fetch('/api/tournament/start', {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify(payload),
+    });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.detail || 'Failed to launch Auto-Tournament');
+
+    activeJobId = data.job_id;
+    document.getElementById('nav-live-badge').classList.remove('hidden');
+    outEl.innerHTML = `<div class="alert alert-green">Launched Auto-Tournament job <code>${esc(data.job_id)}</code> — switching to Live Monitor...</div>`;
     switchView('monitor');
     connectJobStream(data.job_id);
   } catch (err) {
@@ -1356,13 +1885,58 @@ function renderMonitorSnapshot(snap) {
 
   // Live KPIs
   const m = snap.live_metrics || {};
-  document.getElementById('mon-kpis').innerHTML = [
-    ['Elapsed', `${fmtNum(snap.elapsed_sec, 1)}s`],
-    ['Est. ETA', snap.eta_sec !== null && snap.eta_sec !== undefined ? `~${fmtNum(snap.eta_sec, 1)}s` : (snap.status === 'running' ? 'estimating...' : 'done')],
-    ['Train Loss', fmtNum(m.train_loss)],
-    ['Val Loss', fmtNum(m.val_loss)],
-    ['Peak VRAM', `${fmtNum(m.peak_vram_mb || 0, 1)} MB`],
-  ].map(([k,v]) => `<div class="kpi"><div class="kpi-label">${esc(k)}</div><div class="kpi-value">${esc(v)}</div></div>`).join('');
+  const isTourney = snap.adapter === 'auto_tournament' || (m.leaderboard && m.leaderboard.length > 0);
+  if (isTourney) {
+    document.getElementById('mon-kpis').innerHTML = [
+      ['Elapsed', `${fmtNum(snap.elapsed_sec, 1)}s`],
+      ['Est. ETA', snap.eta_sec !== null && snap.eta_sec !== undefined ? `~${fmtNum(snap.eta_sec, 1)}s` : (snap.status === 'running' ? 'estimating...' : 'done')],
+      ['Best Model', m.best_model || '-'],
+      [`Best (${m.primary_metric || 'score'})`, fmtNum(m.best_score)],
+      ['Trials Done', `${(m.leaderboard || []).length}`],
+    ].map(([k,v]) => `<div class="kpi"><div class="kpi-label">${esc(k)}</div><div class="kpi-value" style="font-size:17px;">${esc(v)}</div></div>`).join('');
+  } else {
+    document.getElementById('mon-kpis').innerHTML = [
+      ['Elapsed', `${fmtNum(snap.elapsed_sec, 1)}s`],
+      ['Est. ETA', snap.eta_sec !== null && snap.eta_sec !== undefined ? `~${fmtNum(snap.eta_sec, 1)}s` : (snap.status === 'running' ? 'estimating...' : 'done')],
+      ['Train Loss', fmtNum(m.train_loss)],
+      ['Val Loss', fmtNum(m.val_loss)],
+      ['Peak VRAM', `${fmtNum(m.peak_vram_mb || 0, 1)} MB`],
+    ].map(([k,v]) => `<div class="kpi"><div class="kpi-label">${esc(k)}</div><div class="kpi-value">${esc(v)}</div></div>`).join('');
+  }
+
+  // Live Auto-Tournament Leaderboard Table
+  const lb = (m.leaderboard && m.leaderboard.length ? m.leaderboard : (snap.result && snap.result.tournament ? snap.result.tournament.leaderboard : [])) || [];
+  const lbCard = document.getElementById('mon-leaderboard-card');
+  if (lb.length) {
+    lbCard.classList.remove('hidden');
+    const pm = m.primary_metric || lb[0].primary_metric || 'score';
+    document.getElementById('mon-lb-sub').textContent = `Metric: ${pm} · Ranked by mean ± std across shared splits (live updates after every trial).`;
+    document.getElementById('mon-lb-best').textContent = m.best_model ? `#1 Leader: ${m.best_model} (${fmtNum(m.best_score)})` : `${lb.length} trials`;
+    document.getElementById('mon-lb-body').innerHTML = lb.map(t => {
+      const rankBadge = t.rank === 1
+        ? `<span class="badge badge-green">#1 WINNER</span>`
+        : (t.rank > 0 ? `<span class="badge badge-gray">#${t.rank}</span>` : `<span class="badge badge-red">-</span>`);
+      const scoreTxt = t.mean_score !== null && t.mean_score !== undefined
+        ? `<strong>${fmtNum(t.mean_score)}</strong> <span class="muted">&plusmn; ${fmtNum(t.std_score)}</span>`
+        : `<span style="color:var(--red);">${esc(t.error || 'failed')}</span>`;
+      const schemesTxt = Object.entries(t.per_scheme_scores || {}).map(([k,v]) =>
+        `<span class="badge badge-blue" style="margin-right:4px;">${esc(k)}: ${fmtNum(v)}</span>`
+      ).join('') || '-';
+      return `
+        <tr class="${t.rank === 1 ? 'selected' : ''}">
+          <td>${rankBadge}</td>
+          <td><strong>${esc(t.display_name)}</strong> <span class="muted mono" style="font-size:11px;">(${esc(t.adapter)})</span></td>
+          <td><span class="badge badge-gray">${esc(t.family)}</span></td>
+          <td class="mono" style="font-size:12px;">${esc(t.preset)}</td>
+          <td class="mono">${scoreTxt}</td>
+          <td>${schemesTxt}</td>
+          <td class="mono">${fmtNum(t.train_time_sec, 2)}s</td>
+          <td>${statusBadge(t.status)}</td>
+        </tr>`;
+    }).join('');
+  } else {
+    lbCard.classList.add('hidden');
+  }
 
   // Live loss curve SVG
   const stepTxt = snap.total_steps > 0 ? `Step ${snap.current_step} / ${snap.total_steps}` : `Step ${snap.current_step}`;

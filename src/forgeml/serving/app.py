@@ -15,6 +15,8 @@ from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel, Field
 
+from forgeml.config import TABULAR_ADAPTERS
+
 HTTP_422 = getattr(status, "HTTP_422_UNPROCESSABLE_CONTENT", 422)
 
 
@@ -246,7 +248,7 @@ def _predict_single(bundle: LoadedModelBundle, payload: dict[str, Any]) -> Predi
     model_version = str(bundle.manifest.get("model_version", bundle.manifest.get("run_id", "v1")))
     adapter = str(bundle.manifest.get("adapter", ""))
 
-    if adapter in {"xgboost_clf", "lightgbm_clf"}:
+    if adapter in TABULAR_ADAPTERS:
         if bundle.artifact is None:
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -254,6 +256,7 @@ def _predict_single(bundle: LoadedModelBundle, payload: dict[str, Any]) -> Predi
             )
         pipeline = bundle.artifact["pipeline"]
         label_encoder = bundle.artifact.get("label_encoder")
+        ml_classes: list[str] = bundle.artifact.get("multilabel_classes") or []
         feature_cols: list[str] = bundle.artifact["feature_columns"]
 
         df = pd.DataFrame([{col: payload.get(col) for col in feature_cols}])
@@ -261,9 +264,28 @@ def _predict_single(bundle: LoadedModelBundle, payload: dict[str, Any]) -> Predi
 
         probabilities: dict[str, float] | None = None
         confidence: float | None = None
-        if task_type == "classification":
+        if task_type == "multilabel_classification":
+            arr = np.asarray(raw_pred, dtype=int)
+            prediction: Any = [ml_classes[j] for j in range(len(ml_classes)) if arr[j] == 1]
+            if hasattr(pipeline, "predict_proba"):
+                try:
+                    raw_p = pipeline.predict_proba(df)
+                    if isinstance(raw_p, list):
+                        probs_map: dict[str, float] = {}
+                        for j, p_arr in enumerate(raw_p):
+                            if j < len(ml_classes):
+                                val = (
+                                    float(p_arr[0, 1]) if p_arr.shape[1] > 1 else float(p_arr[0, 0])
+                                )
+                                probs_map[ml_classes[j]] = round(val, 6)
+                        probabilities = probs_map
+                        if probs_map:
+                            confidence = round(max(probs_map.values()), 6)
+                except Exception:
+                    pass
+        elif task_type == "classification":
             if label_encoder is not None:
-                prediction: Any = label_encoder.inverse_transform([raw_pred])[0]
+                prediction = label_encoder.inverse_transform([raw_pred])[0]
                 if hasattr(prediction, "item"):
                     prediction = prediction.item()
                 class_labels = [

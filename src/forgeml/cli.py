@@ -262,6 +262,50 @@ def wizard(
 
 
 @app.command()
+def tournament(
+    dataset: Annotated[Path, typer.Option("--dataset", "-d", help="Dataset file path.")],
+    model_id: Annotated[str, typer.Option("--model-id", "-m", help="Logical model_id.")],
+    target: Annotated[str, typer.Option("--target", "-t", help="Target column name.")],
+    task: Annotated[
+        str, typer.Option("--task", help="classification | multilabel_classification | regression")
+    ] = "classification",
+    depth: Annotated[str, typer.Option("--depth", help="fast | balanced | thorough")] = "fast",
+    splits: Annotated[
+        str, typer.Option("--splits", help="Comma-separated split schemes.")
+    ] = "cv_5fold,holdout_70_30",
+    promote: Annotated[
+        bool, typer.Option("--promote/--no-promote", help="Promote winner to prod/.")
+    ] = True,
+) -> None:
+    """Run a fair multi-model, multi-preset, multi-split Auto-Tournament from CLI."""
+    from forgeml.tournament import TournamentRequest, run_auto_tournament
+
+    req = TournamentRequest(
+        dataset_path=str(dataset),
+        model_id=model_id,
+        target_column=target,
+        task_type=task,  # type: ignore[arg-type]
+        depth=depth,  # type: ignore[arg-type]
+        split_schemes=[s.strip() for s in splits.split(",") if s.strip()],  # type: ignore[arg-type]
+        promote_winner=promote,
+    )
+    summary = run_auto_tournament(req)
+    typer.echo(
+        f"Tournament finished in {summary.elapsed_sec}s "
+        f"({summary.completed_trials}/{summary.total_trials} trials):"
+    )
+    for t in summary.leaderboard[:10]:
+        if t.status == "ok":
+            typer.echo(
+                f"  #{t.rank} {t.display_name} ({t.preset}) | "
+                f"{t.primary_metric}={t.mean_score:.4f} ± {t.std_score:.4f} | "
+                f"schemes={t.per_scheme_scores} | {t.train_time_sec}s"
+            )
+    if summary.winner:
+        typer.echo(f"Winner: {summary.winner.display_name} ({summary.winner.preset})")
+
+
+@app.command()
 def ui(
     prod_dir: Annotated[
         Path,

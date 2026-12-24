@@ -14,7 +14,7 @@ import joblib
 import pandas as pd
 from pydantic import BaseModel, Field
 
-from forgeml.config import RunConfig
+from forgeml.config import TABULAR_ADAPTERS, RunConfig
 from forgeml.evaluation.evaluator import EvaluationReport
 from forgeml.evaluation.gate import GateDecision
 from forgeml.trainers.base import DataBundle
@@ -80,7 +80,14 @@ def build_input_schema(
     train_df = data_bundle.train
     if not feature_cols:
         excluded = {
-            c for c in (config.dataset.target_column, config.dataset.group_column, "cv_fold") if c
+            c
+            for c in (
+                config.dataset.target_column,
+                config.dataset.group_column,
+                "cv_fold",
+                *config.dataset.target_columns,
+            )
+            if c
         }
         feature_cols = [c for c in train_df.columns if c not in excluded]
 
@@ -143,6 +150,9 @@ def build_viz_manifest(
         attribution_component: str | None = (
             "feature_contributions_bar" if eval_report.feature_importance else None
         )
+    elif config.task_type == "multilabel_classification":
+        primary_component = "multilabel_probability_bars"
+        attribution_component = None
     elif config.task_type == "regression":
         primary_component = "numeric_gauge"
         attribution_component = (
@@ -353,7 +363,7 @@ def package_and_promote(
     model_artifact_dir = Path(stage_2_output.get("artifact_dir", ""))
     model_metadata: dict[str, Any] = {}
 
-    if config.adapter in {"xgboost_clf", "lightgbm_clf"}:
+    if config.adapter in TABULAR_ADAPTERS:
         src_joblib = Path(stage_2_output["exported_path"])
         dest_joblib = bundle_dir / "model.joblib"
         shutil.copy2(src_joblib, dest_joblib)

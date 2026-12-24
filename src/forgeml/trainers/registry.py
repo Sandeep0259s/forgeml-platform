@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import importlib
+import importlib.util
 from collections.abc import Callable
+from pathlib import Path
 from typing import overload
 
 from forgeml.config import RunConfig
@@ -10,6 +13,7 @@ from forgeml.trainers.base import BaseTrainer
 
 _REGISTRY: dict[str, type[BaseTrainer]] = {}
 _BUILTINS_LOADED = False
+_LOADED_PLUGIN_PATHS: set[Path] = set()
 
 
 @overload
@@ -39,16 +43,40 @@ def register_trainer(
     return _decorator
 
 
-def ensure_builtins_registered() -> None:
-    """Import built-in ForgeML adapters once so they register themselves."""
-    global _BUILTINS_LOADED
-    if _BUILTINS_LOADED:
-        return
-    # Lazy imports avoid pulling heavy optional ML deps (xgboost/torch) at import time
-    import forgeml.trainers.qlora_trainer  # noqa: F401
-    import forgeml.trainers.xgboost_trainer  # noqa: F401
+def load_custom_adapters(plugins_dir: str | Path = "custom_adapters") -> list[str]:
+    """Auto-discover and import user-defined BaseTrainer plugins from custom_adapters/*.py."""
+    root = Path(plugins_dir)
+    loaded: list[str] = []
+    if not root.exists() or not root.is_dir():
+        return loaded
 
-    _BUILTINS_LOADED = True
+    for py_file in sorted(root.glob("*.py")):
+        if py_file.name.startswith("_"):
+            continue
+        resolved = py_file.resolve()
+        if resolved in _LOADED_PLUGIN_PATHS:
+            continue
+        module_name = f"forgeml_custom_adapter_{py_file.stem}"
+        spec = importlib.util.spec_from_file_location(module_name, resolved)
+        if spec is not None and spec.loader is not None:
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            _LOADED_PLUGIN_PATHS.add(resolved)
+            loaded.append(py_file.stem)
+    return loaded
+
+
+def ensure_builtins_registered() -> None:
+    """Import built-in ForgeML adapters and any user custom_adapters/*.py plugins."""
+    global _BUILTINS_LOADED
+    if not _BUILTINS_LOADED:
+        # Lazy imports avoid pulling heavy optional ML deps (xgboost/torch) at import time
+        import forgeml.trainers.qlora_trainer  # noqa: F401
+        import forgeml.trainers.tabular_trainer  # noqa: F401
+        import forgeml.trainers.xgboost_trainer  # noqa: F401
+
+        _BUILTINS_LOADED = True
+    load_custom_adapters()
 
 
 def get_trainer(name: str) -> type[BaseTrainer]:

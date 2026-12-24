@@ -8,13 +8,41 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-AdapterName = Literal["xgboost_clf", "lightgbm_clf", "qlora_sft", "timm_vision"]
-TaskType = Literal["classification", "regression", "text_generation", "image_classification"]
+AdapterName = str
+TaskType = Literal[
+    "classification",
+    "multilabel_classification",
+    "regression",
+    "text_generation",
+    "image_classification",
+]
 SplitStrategy = Literal["train_val_test", "stratified_kfold", "group_kfold", "pre_split"]
 MissingStrategy = Literal["none", "drop", "median", "mean", "most_frequent"]
+ScalingStrategy = Literal["auto", "none", "standard", "robust", "minmax"]
+SkewTransform = Literal["none", "log1p", "yeo_johnson"]
+CategoricalEncoding = Literal["onehot", "ordinal", "frequency"]
+FeatureSelectionMethod = Literal["none", "mutual_info", "l1", "model_importance"]
 ExportFormat = Literal["joblib", "onnx", "gguf", "torchscript"]
 
 ID_PATTERN = r"^[a-zA-Z0-9][a-zA-Z0-9._-]*$"
+
+TABULAR_ADAPTERS: tuple[str, ...] = (
+    "linear",
+    "naive_bayes",
+    "knn",
+    "svm",
+    "decision_tree",
+    "random_forest",
+    "extra_trees",
+    "gradient_boosting",
+    "xgboost",
+    "lightgbm",
+    "catboost",
+    "mlp",
+    "custom",
+    "xgboost_clf",
+    "lightgbm_clf",
+)
 
 
 class DatasetConfig(BaseModel):
@@ -26,7 +54,16 @@ class DatasetConfig(BaseModel):
     target_column: str | None = Field(
         default=None,
         min_length=1,
-        description="Target column or response field (required for supervised tasks).",
+        description="Target column or response field (or delimited labels for multilabel).",
+    )
+    target_columns: list[str] = Field(
+        default_factory=list,
+        description="Multiple binary target columns for multilabel_classification.",
+    )
+    label_delimiter: str = Field(
+        default=",",
+        min_length=1,
+        description="Delimiter when multilabel targets are stored in a single target_column.",
     )
     prompt_column: str | None = Field(
         default=None,
@@ -81,9 +118,9 @@ class DatasetConfig(BaseModel):
 class CleaningConfig(BaseModel):
     """Reproducible data-cleaning options compiled by the wizard.
 
-    Note: Row-level deduplication and column drops execute in Stage 1 before splitting.
-    Imputation (`missing_strategy` other than `none`/`drop`) MUST be fit strictly on the
-    training split inside Stage 2's bundled preprocessor to prevent split leakage.
+    Row-level deduplication and column drops execute in Stage 1 before splitting.
+    Imputation (`missing_strategy` other than `none`/`drop`) and outlier clipping are
+    fit strictly on the training split inside Stage 2's bundled preprocessor.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -92,6 +129,34 @@ class CleaningConfig(BaseModel):
     missing_strategy: MissingStrategy = "median"
     drop_columns: list[str] = Field(default_factory=list)
     clip_outliers_iqr: bool = False
+
+
+class FeatureEngineeringConfig(BaseModel):
+    """Leak-free feature transformation options fit strictly on the training split."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    scaling: ScalingStrategy = "auto"
+    skew_transform: SkewTransform = "none"
+    categorical_encoding: CategoricalEncoding = "onehot"
+    rare_category_min_freq: float = Field(default=0.01, ge=0.0, lt=0.5)
+    extract_datetime: bool = True
+    add_missing_indicators: bool = False
+
+
+class FeatureSelectionConfig(BaseModel):
+    """Leak-free feature filtering and selection options fit strictly on the training split."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    drop_constant: bool = True
+    max_missing_ratio: float = Field(default=0.6, gt=0.0, le=1.0)
+    max_correlation: float | None = Field(default=None, gt=0.5, lt=1.0)
+    method: FeatureSelectionMethod = "none"
+    top_k: int | None = Field(default=None, ge=1)
+    cumulative_importance: float | None = Field(default=None, gt=0.1, le=1.0)
+    include_features: list[str] = Field(default_factory=list)
+    exclude_features: list[str] = Field(default_factory=list)
 
 
 class EvaluationConfig(BaseModel):
@@ -158,12 +223,14 @@ class RunConfig(BaseModel):
         pattern=ID_PATTERN,
         description="Logical product/model identifier for prod/<model_id>/ isolation and serving.",
     )
-    adapter: AdapterName
+    adapter: AdapterName = Field(..., min_length=1, pattern=ID_PATTERN)
     task_type: TaskType = "classification"
     dry_run: bool = False
     seed: int = Field(default=42, ge=0)
     dataset: DatasetConfig
     cleaning: CleaningConfig = Field(default_factory=CleaningConfig)
+    feature_engineering: FeatureEngineeringConfig = Field(default_factory=FeatureEngineeringConfig)
+    feature_selection: FeatureSelectionConfig = Field(default_factory=FeatureSelectionConfig)
     hyperparameters: dict[str, Any] = Field(default_factory=dict)
     evaluation: EvaluationConfig = Field(default_factory=EvaluationConfig)
     export: ExportConfig = Field(default_factory=ExportConfig)
@@ -180,6 +247,12 @@ class RunConfig(BaseModel):
                 raise ValueError(
                     "text_generation datasets require either 'messages_column' or both "
                     "'prompt_column' and 'target_column'."
+                )
+        elif self.task_type == "multilabel_classification":
+            if not self.dataset.target_column and not self.dataset.target_columns:
+                raise ValueError(
+                    "multilabel_classification requires either 'target_column' "
+                    "(delimited labels) or 'target_columns' (list of binary label columns)."
                 )
         elif not self.dataset.target_column:
             raise ValueError(f"target_column is required for task_type '{self.task_type}'.")

@@ -7,13 +7,18 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from forgeml.config import (
+    TABULAR_ADAPTERS,
     AdapterName,
     CleaningConfig,
     EvaluationConfig,
     ExportConfig,
+    FeatureEngineeringConfig,
+    FeatureSelectionConfig,
     SplitStrategy,
     TaskType,
 )
+from forgeml.data.features import SCALE_SENSITIVE_ADAPTERS
+from forgeml.trainers.tabular_trainer import TABULAR_MODEL_CATALOG, canonical_adapter_name
 from forgeml.wizard.profiler import DatasetProfile
 
 RECOMMENDER_VERSION = "forgeml-heuristic-v1"
@@ -31,6 +36,8 @@ class RecommendationBundle(BaseModel):
     n_splits: int = 5
     suggested_group_column: str | None = None
     cleaning: CleaningConfig = Field(default_factory=CleaningConfig)
+    feature_engineering: FeatureEngineeringConfig = Field(default_factory=FeatureEngineeringConfig)
+    feature_selection: FeatureSelectionConfig = Field(default_factory=FeatureSelectionConfig)
     hyperparameters: dict[str, Any] = Field(default_factory=dict)
     evaluation: EvaluationConfig = Field(default_factory=EvaluationConfig)
     export: ExportConfig = Field(default_factory=ExportConfig)
@@ -109,10 +116,62 @@ def recommend_configuration(
             f"Detected {profile.duplicate_rows} exact duplicate row(s); enabling deduplication."
         )
 
-    # 3. Adapter-specific hyperparameters, evaluation, and export
-    if adapter in {"xgboost_clf", "lightgbm_clf"}:
-        hparams, hparam_notes = _recommend_tabular_hparams(profile, adapter, vram_gb)
-        rationales.update(hparam_notes)
+    # 3. Feature engineering & selection recommendations (zero-leakage)
+    canon = canonical_adapter_name(adapter)
+    audit = profile.feature_audit
+    needs_scale = canon in SCALE_SENSITIVE_ADAPTERS
+    scaling = (
+        "robust"
+        if (needs_scale and profile.outliers_flagged > 0)
+        else ("standard" if needs_scale else "none")
+    )
+    skew_transform = "yeo_johnson" if (needs_scale and len(audit.skewed_columns) > 0) else "none"
+    feature_engineering = FeatureEngineeringConfig(
+        scaling=scaling,  # type: ignore[arg-type]
+        skew_transform=skew_transform,  # type: ignore[arg-type]
+        categorical_encoding="onehot",
+        extract_datetime=True,
+        add_missing_indicators=has_missing and adapter in TABULAR_ADAPTERS,
+    )
+    if needs_scale:
+        rationales["feature_engineering.scaling"] = (
+            f"Adapter '{adapter}' is scale-sensitive; enabling train-only '{scaling}' scaling."
+        )
+
+    max_corr = 0.95 if (len(audit.high_correlation_pairs) > 0 and needs_scale) else None
+    feat_sel_method = (
+        "model_importance" if (profile.n_columns > 25 and adapter in TABULAR_ADAPTERS) else "none"
+    )
+    feature_selection = FeatureSelectionConfig(
+        drop_constant=True,
+        max_missing_ratio=0.6,
+        max_correlation=max_corr,
+        method=feat_sel_method,  # type: ignore[arg-type]
+        cumulative_importance=0.95 if feat_sel_method == "model_importance" else None,
+    )
+    if max_corr is not None:
+        rationales["feature_selection.max_correlation"] = (
+            f"Detected {len(audit.high_correlation_pairs)} collinear pair(s); "
+            "filtering redundant features with |r| >= 0.95 on train split."
+        )
+    if feat_sel_method != "none":
+        rationales["feature_selection.method"] = (
+            f"Wide feature space ({profile.n_columns} cols); selecting features explaining "
+            "95% cumulative importance on train split."
+        )
+
+    # 4. Adapter-specific hyperparameters, evaluation, and export
+    if adapter in TABULAR_ADAPTERS:
+        if canon in {"xgboost", "lightgbm"}:
+            hparams, hparam_notes = _recommend_tabular_hparams(profile, adapter, vram_gb)
+            rationales.update(hparam_notes)
+        else:
+            spec = TABULAR_MODEL_CATALOG.get(canon)
+            hparams = dict(spec.presets["default"]) if spec else {}
+            rationales["hyperparameters"] = (
+                f"Using curated '{canon}' preset calibrated for {profile.total_rows} rows."
+            )
+
         if task_type == "regression":
             evaluation = EvaluationConfig(
                 primary_metric="rmse",
@@ -120,14 +179,23 @@ def recommend_configuration(
                 higher_is_better=False,
             )
             rationales["evaluation.primary_metric"] = "Regression task; gating on lower RMSE."
-        elif profile.is_imbalanced:
+        elif task_type == "multilabel_classification":
+            evaluation = EvaluationConfig(
+                primary_metric="f1_macro",
+                min_improvement=0.005,
+                higher_is_better=True,
+            )
+            rationales["evaluation.primary_metric"] = (
+                "Multi-label classification; gating on macro F1 across all labels."
+            )
+        elif profile.is_imbalanced and len(profile.class_distribution) == 2:
             evaluation = EvaluationConfig(
                 primary_metric="pr_auc",
                 min_improvement=0.005,
                 higher_is_better=True,
             )
             rationales["evaluation.primary_metric"] = (
-                "Imbalanced classification target; PR-AUC is more informative than accuracy."
+                "Imbalanced binary target; PR-AUC is more informative than accuracy."
             )
         else:
             evaluation = EvaluationConfig(
@@ -135,9 +203,13 @@ def recommend_configuration(
                 min_improvement=0.005,
                 higher_is_better=True,
             )
-            rationales["evaluation.primary_metric"] = "Balanced classification; gating on F1-macro."
-        export = ExportConfig(format="onnx")
-        rationales["export.format"] = "ONNX enables portable, low-latency tabular inference."
+            rationales["evaluation.primary_metric"] = (
+                "Classification task; gating on F1-macro across classes."
+            )
+        export = ExportConfig(
+            format="onnx" if canon in {"xgboost", "linear", "random_forest"} else "joblib"
+        )
+        rationales["export.format"] = f"Bundling self-contained {export.format} artifact."
 
     elif adapter == "qlora_sft":
         hparams, hparam_notes = _recommend_qlora_hparams(profile, vram_gb)
@@ -186,6 +258,8 @@ def recommend_configuration(
         n_splits=n_splits,
         suggested_group_column=suggested_group,
         cleaning=cleaning,
+        feature_engineering=feature_engineering,
+        feature_selection=feature_selection,
         hyperparameters=hparams,
         evaluation=evaluation,
         export=export,

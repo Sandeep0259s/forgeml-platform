@@ -18,6 +18,7 @@ from forgeml.data.clean import (
     load_dataframe,
     preview_cleaning,
 )
+from forgeml.data.features import FeatureAuditReport, audit_features
 from forgeml.data.validate import check_split_leakage
 
 SplitStatus = Literal["train_val_test", "train_test_only", "single_unsplit", "incomplete_splits"]
@@ -74,6 +75,7 @@ class DatasetProfile(BaseModel):
     minority_class_ratio: float | None = None
     is_small_cohort: bool = False
     is_imbalanced: bool = False
+    feature_audit: FeatureAuditReport = Field(default_factory=FeatureAuditReport)
     issues: list[ProfileIssue] = Field(default_factory=list)
 
     def has_issue(self, code: str) -> bool:
@@ -374,6 +376,43 @@ def profile_dataset(
             )
         )
 
+    feat_audit = audit_features(combined, exclude_columns=protected)
+    if feat_audit.constant_columns:
+        issues.append(
+            ProfileIssue(
+                severity="warning",
+                code="constant_features",
+                message=(
+                    f"Constant/zero-variance column(s) detected: "
+                    f"{', '.join(feat_audit.constant_columns[:5])} (will be auto-dropped)."
+                ),
+            )
+        )
+    if feat_audit.high_correlation_pairs:
+        top_pair = feat_audit.high_correlation_pairs[0]
+        issues.append(
+            ProfileIssue(
+                severity="info",
+                code="collinear_features",
+                message=(
+                    f"{len(feat_audit.high_correlation_pairs)} highly correlated feature pair(s) "
+                    f"(e.g., {top_pair['col_a']} & {top_pair['col_b']} r={top_pair['corr']}). "
+                    "Consider correlation filtering or feature selection."
+                ),
+            )
+        )
+    if feat_audit.skewed_columns:
+        issues.append(
+            ProfileIssue(
+                severity="info",
+                code="skewed_features",
+                message=(
+                    f"{len(feat_audit.skewed_columns)} heavily skewed numeric column(s) detected; "
+                    "log1p or yeo_johnson transform available for linear/neural models."
+                ),
+            )
+        )
+
     return DatasetProfile(
         dataset_path=str(dataset_path),
         file_format=file_format,
@@ -394,6 +433,7 @@ def profile_dataset(
         minority_class_ratio=minority_ratio,
         is_small_cohort=is_small_cohort,
         is_imbalanced=is_imbalanced,
+        feature_audit=feat_audit,
         issues=issues,
     )
 

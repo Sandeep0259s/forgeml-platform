@@ -9,7 +9,13 @@ from typing import Any
 import numpy as np
 import pandas as pd
 from pydantic import BaseModel, Field
-from sklearn.model_selection import GroupKFold, GroupShuffleSplit, StratifiedKFold, train_test_split
+from sklearn.model_selection import (
+    GroupKFold,
+    GroupShuffleSplit,
+    KFold,
+    StratifiedKFold,
+    train_test_split,
+)
 
 from forgeml.config import CleaningConfig, RunConfig
 
@@ -322,18 +328,23 @@ def split_dataframe(df: pd.DataFrame, config: RunConfig) -> dict[str, pd.DataFra
         )
         train_df = train_df.reset_index(drop=True)
         n_splits = min(ds.n_splits, len(train_df))
+        use_stratified = False
         if target and config.task_type == "classification":
             min_class = int(train_df[target].value_counts().min())
             n_splits = min(n_splits, min_class)
+            use_stratified = True
         if n_splits < 2:
-            raise ValueError(
-                "Not enough samples per class in training split to perform StratifiedKFold."
-            )
-        skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)
+            raise ValueError("Not enough samples in training split to perform K-Fold CV.")
+
         folds = np.zeros(len(train_df), dtype=int)
-        y = train_df[target] if target else np.zeros(len(train_df), dtype=int)
-        for fold_idx, (_, val_idx) in enumerate(skf.split(train_df, y)):
-            folds[val_idx] = fold_idx
+        if use_stratified and target:
+            skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)
+            for fold_idx, (_, val_idx) in enumerate(skf.split(train_df, train_df[target])):
+                folds[val_idx] = fold_idx
+        else:
+            kf = KFold(n_splits=n_splits, shuffle=True, random_state=seed)
+            for fold_idx, (_, val_idx) in enumerate(kf.split(train_df)):
+                folds[val_idx] = fold_idx
         train_df["cv_fold"] = folds
         return {
             "train": train_df,

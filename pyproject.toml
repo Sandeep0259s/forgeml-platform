@@ -27,6 +27,7 @@ dev = [
 tabular = [
     "xgboost>=2.1",
     "lightgbm>=4.5",
+    "catboost>=1.2",
     "shap>=0.46",
     "onnx>=1.16",
     "skl2onnx>=1.17",

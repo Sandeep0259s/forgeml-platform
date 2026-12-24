@@ -13,11 +13,13 @@ import pandas as pd
 from pydantic import BaseModel, Field
 from sklearn.metrics import (
     confusion_matrix,
+    f1_score,
     precision_recall_curve,
     roc_curve,
 )
+from sklearn.preprocessing import label_binarize
 
-from forgeml.config import RunConfig
+from forgeml.config import TABULAR_ADAPTERS, RunConfig
 from forgeml.trainers.base import DataBundle
 
 
@@ -35,6 +37,7 @@ class EvaluationReport(BaseModel):
     metrics: dict[str, float] = Field(default_factory=dict)
     cv_metrics: dict[str, float] = Field(default_factory=dict)
     feature_importance: dict[str, float] = Field(default_factory=dict)
+    feature_selection: dict[str, Any] = Field(default_factory=dict)
     plot_paths: dict[str, str] = Field(default_factory=dict)
     sample_predictions: list[dict[str, Any]] = Field(default_factory=list)
 
@@ -180,7 +183,7 @@ def _generate_tabular_plots(
         plt.close(fig)
         saved["confusion_matrix"] = str(cm_path)
 
-        # 2. Binary ROC & PR curves
+        # 2. Binary or Multiclass OVR ROC & PR curves
         if y_proba is not None and y_proba.ndim == 2 and y_proba.shape[1] == 2:
             pos_prob = y_proba[:, 1]
             with contextlib.suppress(ValueError):
@@ -210,8 +213,45 @@ def _generate_tabular_plots(
                 fig.savefig(pr_path, dpi=120)
                 plt.close(fig)
                 saved["pr_curve"] = str(pr_path)
+        elif y_proba is not None and y_proba.ndim == 2 and 2 < y_proba.shape[1] <= 10:
+            n_cls = y_proba.shape[1]
+            y_bin = label_binarize(y_true, classes=list(range(n_cls)))
+            with contextlib.suppress(ValueError):
+                fig, ax = plt.subplots(figsize=(5.5, 4.2))
+                for idx in range(n_cls):
+                    if y_bin[:, idx].sum() == 0:
+                        continue
+                    fpr, tpr, _ = roc_curve(y_bin[:, idx], y_proba[:, idx])
+                    lbl = str(classes[idx]) if classes and idx < len(classes) else f"class_{idx}"
+                    ax.plot(fpr, tpr, label=lbl)
+                ax.plot([0, 1], [0, 1], "--", color="gray")
+                ax.set_title("Multiclass ROC Curve (One-vs-Rest)")
+                ax.set_xlabel("False Positive Rate")
+                ax.set_ylabel("True Positive Rate")
+                ax.legend(fontsize=8)
+                fig.tight_layout()
+                roc_path = plots_dir / "roc_curve.png"
+                fig.savefig(roc_path, dpi=120)
+                plt.close(fig)
+                saved["roc_curve"] = str(roc_path)
+    elif task_type == "multilabel_classification":
+        if classes and y_true.ndim == 2:
+            per_label_f1 = [
+                float(f1_score(y_true[:, j], y_pred[:, j], zero_division=0))
+                for j in range(min(len(classes), y_true.shape[1]))
+            ]
+            fig, ax = plt.subplots(figsize=(6, max(3.5, 0.4 * len(per_label_f1))))
+            ax.barh([str(c) for c in classes[: len(per_label_f1)]], per_label_f1)
+            ax.set_xlim(0.0, 1.0)
+            ax.set_title("Per-Label F1 Score")
+            ax.set_xlabel("F1 Score")
+            fig.tight_layout()
+            ml_path = plots_dir / "per_label_f1.png"
+            fig.savefig(ml_path, dpi=120)
+            plt.close(fig)
+            saved["per_label_f1"] = str(ml_path)
     else:
-        # Regression residuals scatter
+        # Regression actual vs predicted + residuals
         fig, ax = plt.subplots(figsize=(5, 4))
         ax.scatter(y_true, y_pred, alpha=0.7)
         lo = float(min(np.min(y_true), np.min(y_pred)))
@@ -225,6 +265,19 @@ def _generate_tabular_plots(
         fig.savefig(reg_path, dpi=120)
         plt.close(fig)
         saved["actual_vs_predicted"] = str(reg_path)
+
+        residuals = np.asarray(y_true, dtype=float) - np.asarray(y_pred, dtype=float)
+        fig, ax = plt.subplots(figsize=(5, 4))
+        ax.hist(residuals, bins=25, alpha=0.8)
+        ax.axvline(0.0, color="gray", linestyle="--")
+        ax.set_title("Residual Distribution (Actual - Predicted)")
+        ax.set_xlabel("Residual")
+        ax.set_ylabel("Count")
+        fig.tight_layout()
+        res_path = plots_dir / "residuals.png"
+        fig.savefig(res_path, dpi=120)
+        plt.close(fig)
+        saved["residuals"] = str(res_path)
 
     # 3. Feature importance bar chart
     if feature_importance:
@@ -304,18 +357,59 @@ def evaluate_candidate(
         plot_paths["loss_curve"] = loss_plot
 
     feature_importance: dict[str, float] = {}
+    feature_selection_report: dict[str, Any] = {}
     sample_predictions: list[dict[str, Any]] = []
 
     exported_path = Path(stage_2_output.get("exported_path", ""))
-    if config.adapter in {"xgboost_clf", "lightgbm_clf"} and exported_path.is_file():
+    if config.adapter in TABULAR_ADAPTERS and exported_path.is_file():
         artifact = joblib.load(exported_path)
         pipeline = artifact["pipeline"]
         label_encoder = artifact.get("label_encoder")
+        mlb = artifact.get("mlb")
+        ml_classes = artifact.get("multilabel_classes") or []
         feature_cols = artifact["feature_columns"]
+        feature_selection_report = artifact.get("feature_selection_report") or {}
         target_col = config.dataset.target_column
+        target_cols = config.dataset.target_columns
         eval_df = data_bundle.splits[eval_split]
 
-        if target_col and target_col in eval_df.columns:
+        if config.task_type == "multilabel_classification":
+            X_eval = eval_df[feature_cols]
+            if target_cols:
+                y_true = eval_df[target_cols].fillna(0).astype(int).to_numpy()
+            elif target_col and mlb is not None:
+                delim = config.dataset.label_delimiter
+                parsed = [
+                    [lbl.strip() for lbl in str(v).split(delim) if lbl.strip()]
+                    if pd.notna(v) and str(v).strip()
+                    else []
+                    for v in eval_df[target_col].tolist()
+                ]
+                y_true = mlb.transform(parsed)
+            else:
+                y_true = np.zeros((len(eval_df), len(ml_classes)), dtype=int)
+            y_pred = np.asarray(pipeline.predict(X_eval), dtype=int)
+            tabular_plots = _generate_tabular_plots(
+                plots_dir=plots_dir,
+                y_true=y_true,
+                y_pred=y_pred,
+                y_proba=None,
+                classes=ml_classes,
+                feature_importance={},
+                task_type=config.task_type,
+            )
+            plot_paths.update(tabular_plots)
+            for idx in range(min(10, len(eval_df))):
+                sample_predictions.append(
+                    {
+                        "row": idx,
+                        "actual": [ml_classes[j] for j in range(len(ml_classes)) if y_true[idx, j]],
+                        "predicted": [
+                            ml_classes[j] for j in range(len(ml_classes)) if y_pred[idx, j]
+                        ],
+                    }
+                )
+        elif target_col and target_col in eval_df.columns:
             X_eval = eval_df[feature_cols]
             if label_encoder is not None:
                 y_true = label_encoder.transform(eval_df[target_col].to_numpy())
@@ -324,11 +418,10 @@ def evaluate_candidate(
                 y_true = eval_df[target_col].to_numpy(dtype=float)
                 classes = None
             y_pred = pipeline.predict(X_eval)
-            y_proba = (
-                pipeline.predict_proba(X_eval)
-                if config.task_type == "classification" and hasattr(pipeline, "predict_proba")
-                else None
-            )
+            y_proba = None
+            if config.task_type == "classification" and hasattr(pipeline, "predict_proba"):
+                with contextlib.suppress(Exception):
+                    y_proba = pipeline.predict_proba(X_eval)
 
             feature_importance = _extract_tabular_feature_importance(pipeline, feature_cols, X_eval)
             tabular_plots = _generate_tabular_plots(
@@ -390,6 +483,7 @@ def evaluate_candidate(
         metrics=metrics,
         cv_metrics=cv_metrics,
         feature_importance=feature_importance,
+        feature_selection=feature_selection_report,
         plot_paths=plot_paths,
         sample_predictions=sample_predictions,
     )

@@ -162,6 +162,11 @@ def _validate_required_columns(df: pd.DataFrame, config: RunConfig, split_label:
                 required.append(ds.prompt_column)
             if ds.target_column:
                 required.append(ds.target_column)
+    elif config.task_type == "multilabel_classification":
+        if ds.target_columns:
+            required.extend(ds.target_columns)
+        elif ds.target_column:
+            required.append(ds.target_column)
     elif ds.target_column:
         required.append(ds.target_column)
 

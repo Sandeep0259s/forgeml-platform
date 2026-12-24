@@ -19,6 +19,8 @@ from forgeml.config import (
     CleaningConfig,
     EvaluationConfig,
     ExportConfig,
+    FeatureEngineeringConfig,
+    FeatureSelectionConfig,
     HardwareConfig,
     MLflowConfig,
     TaskType,
@@ -29,6 +31,9 @@ from forgeml.progress import (
     set_active_progress,
 )
 from forgeml.serving.app import ModelBundleStore
+from forgeml.tournament import TournamentRequest, run_auto_tournament
+from forgeml.trainers.registry import list_adapters
+from forgeml.trainers.tabular_trainer import list_tabular_models
 from forgeml.wizard.compiler import (
     compile_run_config,
     diff_config_yaml,
@@ -59,9 +64,11 @@ class CompileOrRunRequest(BaseModel):
     run_id: str
     model_id: str
     dataset_path: str
-    adapter: AdapterName = "xgboost_clf"
+    adapter: AdapterName = "xgboost"
     task_type: TaskType = "classification"
     target_column: str | None = None
+    target_columns: list[str] = Field(default_factory=list)
+    label_delimiter: str = ","
     prompt_column: str | None = None
     messages_column: str | None = None
     group_column: str | None = None
@@ -70,6 +77,8 @@ class CompileOrRunRequest(BaseModel):
     val_size: float | None = None
     n_splits: int | None = None
     cleaning: CleaningConfig | None = None
+    feature_engineering: FeatureEngineeringConfig | None = None
+    feature_selection: FeatureSelectionConfig | None = None
     hyperparameters: dict[str, Any] | None = None
     evaluation: EvaluationConfig | None = None
     export: ExportConfig | None = None
@@ -125,6 +134,13 @@ def create_studio_router(
     router = APIRouter(prefix="/api", tags=["studio"])
     store = ModelBundleStore(prod_dir)
     job_registry = RunProgressRegistry()
+
+    @router.get("/models/catalog")
+    def api_model_catalog(task_type: str | None = None) -> dict[str, Any]:
+        return {
+            "tabular_models": list_tabular_models(task_type),
+            "registered_adapters": list_adapters(),
+        }
 
     @router.get("/datasets")
     def list_datasets() -> dict[str, Any]:
@@ -213,6 +229,8 @@ def create_studio_router(
             dataset_path=req.dataset_path,
             recommendation=rec,
             target_column=req.target_column,
+            target_columns=req.target_columns,
+            label_delimiter=req.label_delimiter,
             prompt_column=req.prompt_column,
             messages_column=req.messages_column,
             group_column=effective_group,
@@ -221,6 +239,8 @@ def create_studio_router(
             val_size=req.val_size,
             n_splits=req.n_splits,
             cleaning=effective_cleaning,
+            feature_engineering=req.feature_engineering,
+            feature_selection=req.feature_selection,
             hyperparameters=req.hyperparameters,
             evaluation=req.evaluation,
             export=req.export,
@@ -318,6 +338,60 @@ def create_studio_router(
             "model_id": compiled.model_id,
             "saved_path": saved_path,
             "yaml": yaml_text,
+            "status": tracker.status,
+        }
+
+    @router.post("/tournament/start")
+    def api_start_tournament(req: TournamentRequest) -> dict[str, Any]:
+        """Launch a multi-model, multi-preset, multi-split Auto-Tournament in the background."""
+        run_label = req.run_prefix or f"{req.model_id}_tournament"
+        tracker = job_registry.create(
+            run_id=run_label,
+            model_id=req.model_id,
+            adapter="auto_tournament",
+        )
+        tracker.log(
+            f"Starting Auto-Tournament ({req.task_type}, depth={req.depth}, "
+            f"splits={req.split_schemes})..."
+        )
+
+        def _worker() -> None:
+            token = set_active_progress(tracker)
+            try:
+                summary = run_auto_tournament(
+                    req,
+                    tracking_uri=tracking_uri,
+                    runs_config_dir=runs_config_dir,
+                    eval_root=eval_dir,
+                    bundle_root=bundles_dir,
+                    prod_root=prod_dir,
+                    tracker=tracker,
+                )
+                promo = summary.promotion_result or {}
+                tracker.complete(
+                    {
+                        "status": promo.get("status", "completed"),
+                        "promoted": bool(promo.get("promoted", False)),
+                        "model_id": req.model_id,
+                        "mlflow_run_id": promo.get("mlflow_run_id"),
+                        "stages": promo.get("stages", []),
+                        "tournament": summary.model_dump(mode="json"),
+                    }
+                )
+            except Exception as exc:
+                if tracker.status != "failed":
+                    tracker.fail(str(exc))
+            finally:
+                reset_active_progress(token)
+
+        thread = threading.Thread(
+            target=_worker, name=f"forgeml-tourney-{tracker.job_id}", daemon=True
+        )
+        thread.start()
+        return {
+            "job_id": tracker.job_id,
+            "run_id": run_label,
+            "model_id": req.model_id,
             "status": tracker.status,
         }
 

@@ -13,6 +13,8 @@ from forgeml.config import (
     DatasetConfig,
     EvaluationConfig,
     ExportConfig,
+    FeatureEngineeringConfig,
+    FeatureSelectionConfig,
     HardwareConfig,
     MLflowConfig,
     RunConfig,
@@ -48,6 +50,8 @@ def compile_run_config(
     dataset_path: str | Path,
     recommendation: RecommendationBundle,
     target_column: str | None = None,
+    target_columns: list[str] | None = None,
+    label_delimiter: str = ",",
     prompt_column: str | None = None,
     messages_column: str | None = None,
     group_column: str | None = None,
@@ -59,6 +63,8 @@ def compile_run_config(
     val_size: float | None = None,
     n_splits: int | None = None,
     cleaning: CleaningConfig | None = None,
+    feature_engineering: FeatureEngineeringConfig | None = None,
+    feature_selection: FeatureSelectionConfig | None = None,
     hyperparameters: dict[str, Any] | None = None,
     evaluation: EvaluationConfig | None = None,
     export: ExportConfig | None = None,
@@ -73,6 +79,8 @@ def compile_run_config(
     final_val_size = recommendation.val_size if val_size is None else val_size
     final_n_splits = recommendation.n_splits if n_splits is None else n_splits
     final_cleaning = cleaning or recommendation.cleaning
+    final_fe = feature_engineering or recommendation.feature_engineering
+    final_fs = feature_selection or recommendation.feature_selection
     final_hparams = (
         dict(recommendation.hyperparameters) if hyperparameters is None else dict(hyperparameters)
     )
@@ -113,6 +121,8 @@ def compile_run_config(
     dataset_cfg = DatasetConfig(
         path=str(dataset_path),
         target_column=target_column,
+        target_columns=target_columns or [],
+        label_delimiter=label_delimiter,
         prompt_column=prompt_column,
         messages_column=messages_column,
         group_column=group_column,
@@ -134,6 +144,8 @@ def compile_run_config(
         seed=seed,
         dataset=dataset_cfg,
         cleaning=final_cleaning,
+        feature_engineering=final_fe,
+        feature_selection=final_fs,
         hyperparameters=final_hparams,
         evaluation=final_eval,
         export=final_export,
