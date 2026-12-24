@@ -19,8 +19,15 @@ from sklearn.metrics import (
 )
 from sklearn.preprocessing import label_binarize
 
-from forgeml.config import TABULAR_ADAPTERS, RunConfig
+from forgeml.config import (
+    ANOMALY_ADAPTERS,
+    CLUSTERING_ADAPTERS,
+    RANKING_ADAPTERS,
+    TABULAR_ADAPTERS,
+    RunConfig,
+)
 from forgeml.trainers.base import DataBundle
+from forgeml.trainers.tabular_trainer import compute_tabular_metrics
 
 
 class EvaluationReport(BaseModel):
@@ -38,6 +45,9 @@ class EvaluationReport(BaseModel):
     cv_metrics: dict[str, float] = Field(default_factory=dict)
     feature_importance: dict[str, float] = Field(default_factory=dict)
     feature_selection: dict[str, Any] = Field(default_factory=dict)
+    decision_threshold: float | None = None
+    slice_metrics: dict[str, dict[str, dict[str, float | int]]] = Field(default_factory=dict)
+    worst_slice: dict[str, Any] | None = None
     plot_paths: dict[str, str] = Field(default_factory=dict)
     sample_predictions: list[dict[str, Any]] = Field(default_factory=list)
 
@@ -334,6 +344,91 @@ def _generate_loss_curve_plot(
     return str(out_path)
 
 
+def _compute_slice_metrics_and_plot(
+    *,
+    eval_df: pd.DataFrame,
+    slice_columns: list[str],
+    y_true: np.ndarray,
+    y_pred: np.ndarray,
+    y_proba: np.ndarray | None,
+    task_type: str,
+    n_classes: int | None,
+    primary_metric: str,
+    higher_is_better: bool,
+    cost_matrix: Any,
+    plots_dir: Path,
+) -> tuple[dict[str, dict[str, dict[str, float | int]]], dict[str, Any] | None, str | None]:
+    """Evaluate primary_metric per subgroup slice and plot slice performance."""
+    slice_metrics: dict[str, dict[str, dict[str, float | int]]] = {}
+    worst: dict[str, Any] | None = None
+    plot_rows: list[tuple[str, float]] = []
+
+    for scol in slice_columns:
+        if scol not in eval_df.columns:
+            continue
+        col_buckets: dict[str, dict[str, float | int]] = {}
+        series = eval_df[scol].fillna("(missing)").astype(str)
+        for sval, idx in series.groupby(series).groups.items():
+            pos = eval_df.index.get_indexer(idx)
+            if len(pos) < 2:
+                continue
+            yt_s = y_true[pos]
+            yp_s = y_pred[pos]
+            ypr_s = y_proba[pos] if y_proba is not None else None
+            m = compute_tabular_metrics(
+                y_true=yt_s,
+                y_pred=yp_s,
+                y_proba=ypr_s,
+                task_type=task_type,
+                n_classes=n_classes,
+                cost_matrix=cost_matrix,
+            )
+            score = m.get(primary_metric)
+            if score is None:
+                continue
+            col_buckets[str(sval)] = {
+                "count": int(len(pos)),
+                primary_metric: round(float(score), 5),
+            }
+            plot_rows.append((f"{scol}={sval} (n={len(pos)})", float(score)))
+            if worst is None or (
+                (score < worst["score"]) if higher_is_better else (score > worst["score"])
+            ):
+                worst = {
+                    "column": scol,
+                    "value": str(sval),
+                    "count": int(len(pos)),
+                    "metric": primary_metric,
+                    "score": round(float(score), 5),
+                }
+        if col_buckets:
+            slice_metrics[scol] = col_buckets
+
+    plot_path: str | None = None
+    if plot_rows:
+        with contextlib.suppress(Exception):
+            import matplotlib
+
+            matplotlib.use("Agg")
+            import matplotlib.pyplot as plt
+
+            plots_dir.mkdir(parents=True, exist_ok=True)
+            plot_rows.sort(key=lambda kv: kv[1])
+            labels = [r[0] for r in plot_rows[:18]]
+            vals = [r[1] for r in plot_rows[:18]]
+            fig, ax = plt.subplots(figsize=(6.5, max(3.5, 0.35 * len(labels))))
+            ax.barh(labels, vals)
+            ax.set_title(f"Slice Performance ({primary_metric})")
+            ax.set_xlabel(primary_metric)
+            fig.tight_layout()
+            out_p = plots_dir / "slice_performance.png"
+            fig.savefig(out_p, dpi=120)
+            plt.close(fig)
+            plot_path = str(out_p)
+
+    return slice_metrics, worst, plot_path
+
+
 def evaluate_candidate(
     *,
     config: RunConfig,
@@ -358,6 +453,9 @@ def evaluate_candidate(
 
     feature_importance: dict[str, float] = {}
     feature_selection_report: dict[str, Any] = {}
+    decision_threshold: float | None = None
+    slice_metrics: dict[str, dict[str, dict[str, float | int]]] = {}
+    worst_slice: dict[str, Any] | None = None
     sample_predictions: list[dict[str, Any]] = []
 
     exported_path = Path(stage_2_output.get("exported_path", ""))
@@ -369,6 +467,7 @@ def evaluate_candidate(
         ml_classes = artifact.get("multilabel_classes") or []
         feature_cols = artifact["feature_columns"]
         feature_selection_report = artifact.get("feature_selection_report") or {}
+        decision_threshold = artifact.get("decision_threshold")
         target_col = config.dataset.target_column
         target_cols = config.dataset.target_columns
         eval_df = data_bundle.splits[eval_split]
@@ -417,11 +516,21 @@ def evaluate_candidate(
             else:
                 y_true = eval_df[target_col].to_numpy(dtype=float)
                 classes = None
-            y_pred = pipeline.predict(X_eval)
             y_proba = None
             if config.task_type == "classification" and hasattr(pipeline, "predict_proba"):
                 with contextlib.suppress(Exception):
                     y_proba = pipeline.predict_proba(X_eval)
+            if (
+                config.task_type == "classification"
+                and classes is not None
+                and len(classes) == 2
+                and y_proba is not None
+                and decision_threshold is not None
+                and float(decision_threshold) != 0.5
+            ):
+                y_pred = (y_proba[:, 1] >= float(decision_threshold)).astype(int)
+            else:
+                y_pred = pipeline.predict(X_eval)
 
             feature_importance = _extract_tabular_feature_importance(pipeline, feature_cols, X_eval)
             tabular_plots = _generate_tabular_plots(
@@ -434,6 +543,23 @@ def evaluate_candidate(
                 task_type=config.task_type,
             )
             plot_paths.update(tabular_plots)
+
+            if config.evaluation.slice_columns:
+                slice_metrics, worst_slice, slice_plot = _compute_slice_metrics_and_plot(
+                    eval_df=eval_df,
+                    slice_columns=config.evaluation.slice_columns,
+                    y_true=y_true,
+                    y_pred=y_pred,
+                    y_proba=y_proba,
+                    task_type=config.task_type,
+                    n_classes=len(classes) if classes is not None else None,
+                    primary_metric=config.evaluation.primary_metric,
+                    higher_is_better=config.evaluation.higher_is_better,
+                    cost_matrix=config.evaluation.cost_matrix,
+                    plots_dir=plots_dir,
+                )
+                if slice_plot:
+                    plot_paths["slice_performance"] = slice_plot
 
             # Save up to 10 sample predictions for auditability
             for idx in range(min(10, len(eval_df))):
@@ -451,6 +577,70 @@ def evaluate_candidate(
                 if y_proba is not None:
                     entry["confidence"] = round(float(np.max(y_proba[idx])), 4)
                 sample_predictions.append(entry)
+    elif config.adapter in ANOMALY_ADAPTERS + CLUSTERING_ADAPTERS and exported_path.is_file():
+        artifact = joblib.load(exported_path)
+        pipeline = artifact["pipeline"]
+        feature_cols = artifact["feature_columns"]
+        eval_df = data_bundle.splits[eval_split]
+        X_t = pipeline.named_steps["preprocessor"].transform(eval_df[feature_cols])
+        est = pipeline.named_steps["estimator"]
+        with contextlib.suppress(Exception):
+            import matplotlib
+
+            matplotlib.use("Agg")
+            import matplotlib.pyplot as plt
+
+            plots_dir.mkdir(parents=True, exist_ok=True)
+            if config.task_type == "anomaly_detection":
+                from forgeml.trainers.unsupervised_trainer import _anomaly_scores
+
+                scores = _anomaly_scores(est, X_t)
+                fig, ax = plt.subplots(figsize=(5.5, 4))
+                ax.hist(scores, bins=30, alpha=0.85)
+                ax.set_title("Anomaly Score Distribution")
+                ax.set_xlabel("Anomaly Score (higher = more anomalous)")
+                ax.set_ylabel("Count")
+                fig.tight_layout()
+                out_p = plots_dir / "anomaly_score_distribution.png"
+                fig.savefig(out_p, dpi=120)
+                plt.close(fig)
+                plot_paths["anomaly_score_distribution"] = str(out_p)
+            else:
+                labels = pd.Series(est.predict(X_t)).value_counts().sort_index()
+                fig, ax = plt.subplots(figsize=(5.5, 4))
+                ax.bar([str(k) for k in labels.index], labels.values)
+                ax.set_title("Cluster Sizes")
+                ax.set_xlabel("Cluster ID")
+                ax.set_ylabel("Count")
+                fig.tight_layout()
+                out_p = plots_dir / "cluster_sizes.png"
+                fig.savefig(out_p, dpi=120)
+                plt.close(fig)
+                plot_paths["cluster_sizes"] = str(out_p)
+    elif config.adapter in RANKING_ADAPTERS and exported_path.is_file():
+        artifact = joblib.load(exported_path)
+        pipeline = artifact["pipeline"]
+        feature_cols = artifact["feature_columns"]
+        eval_df = data_bundle.splits[eval_split]
+        X_eval = eval_df[feature_cols]
+        feature_importance = _extract_tabular_feature_importance(pipeline, feature_cols, X_eval)
+        if feature_importance:
+            with contextlib.suppress(Exception):
+                import matplotlib
+
+                matplotlib.use("Agg")
+                import matplotlib.pyplot as plt
+
+                plots_dir.mkdir(parents=True, exist_ok=True)
+                top_items = list(feature_importance.items())[:12]
+                fig, ax = plt.subplots(figsize=(6, max(3.5, 0.35 * len(top_items))))
+                ax.barh([k for k, _ in reversed(top_items)], [v for _, v in reversed(top_items)])
+                ax.set_title("Ranking Feature Importance")
+                fig.tight_layout()
+                out_p = plots_dir / "feature_importance.png"
+                fig.savefig(out_p, dpi=120)
+                plt.close(fig)
+                plot_paths["feature_importance"] = str(out_p)
     elif config.adapter == "qlora_sft":
         eval_df = data_bundle.splits[eval_split]
         prompt_col = config.dataset.prompt_column
@@ -484,6 +674,9 @@ def evaluate_candidate(
         cv_metrics=cv_metrics,
         feature_importance=feature_importance,
         feature_selection=feature_selection_report,
+        decision_threshold=decision_threshold,
+        slice_metrics=slice_metrics,
+        worst_slice=worst_slice,
         plot_paths=plot_paths,
         sample_predictions=sample_predictions,
     )

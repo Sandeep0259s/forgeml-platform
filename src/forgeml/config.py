@@ -13,6 +13,9 @@ TaskType = Literal[
     "classification",
     "multilabel_classification",
     "regression",
+    "anomaly_detection",
+    "clustering",
+    "learning_to_rank",
     "text_generation",
     "image_classification",
 ]
@@ -29,6 +32,7 @@ SkewTransform = Literal["none", "log1p", "yeo_johnson"]
 CategoricalEncoding = Literal["onehot", "ordinal", "frequency"]
 TextStrategy = Literal["auto", "tfidf", "tfidf_char", "embeddings", "none"]
 FeatureSelectionMethod = Literal["none", "mutual_info", "l1", "model_importance"]
+CalibrationMethod = Literal["none", "sigmoid", "isotonic"]
 ExportFormat = Literal["joblib", "onnx", "gguf", "torchscript"]
 
 ID_PATTERN = r"^[a-zA-Z0-9][a-zA-Z0-9._-]*$"
@@ -49,6 +53,30 @@ TABULAR_ADAPTERS: tuple[str, ...] = (
     "custom",
     "xgboost_clf",
     "lightgbm_clf",
+)
+
+ANOMALY_ADAPTERS: tuple[str, ...] = (
+    "isolation_forest",
+    "lof",
+    "one_class_svm",
+    "autoencoder",
+)
+
+CLUSTERING_ADAPTERS: tuple[str, ...] = (
+    "kmeans",
+    "hdbscan",
+    "gmm",
+)
+
+RANKING_ADAPTERS: tuple[str, ...] = (
+    "xgb_ranker",
+    "lgbm_ranker",
+    "catboost_ranker",
+    "sklearn_ranker",
+)
+
+ALL_STRUCTURED_ADAPTERS: tuple[str, ...] = (
+    TABULAR_ADAPTERS + ANOMALY_ADAPTERS + CLUSTERING_ADAPTERS + RANKING_ADAPTERS
 )
 
 
@@ -192,14 +220,32 @@ class FeatureSelectionConfig(BaseModel):
     exclude_features: list[str] = Field(default_factory=list)
 
 
+class CostMatrixConfig(BaseModel):
+    """Asymmetric business cost/benefit matrix for binary classification."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    fp_cost: float = Field(default=1.0, ge=0.0)
+    fn_cost: float = Field(default=1.0, ge=0.0)
+    tp_benefit: float = Field(default=0.0, ge=0.0)
+    tn_benefit: float = Field(default=0.0, ge=0.0)
+
+
 class EvaluationConfig(BaseModel):
-    """Evaluation metric and promotion gate threshold configuration."""
+    """Evaluation metric, calibration, threshold tuning, slicing, OOD & gate configuration."""
 
     model_config = ConfigDict(extra="forbid")
 
     primary_metric: str = Field(default="f1_macro", min_length=1)
     min_improvement: float = Field(default=0.0, ge=0.0)
     higher_is_better: bool = True
+    calibration: CalibrationMethod = "none"
+    optimize_threshold: bool = False
+    threshold_metric: str | None = None
+    cost_matrix: CostMatrixConfig | None = None
+    slice_columns: list[str] = Field(default_factory=list)
+    min_slice_score: float | None = None
+    ood_detection: bool = True
 
 
 class ExportConfig(BaseModel):
@@ -286,6 +332,15 @@ class RunConfig(BaseModel):
                 raise ValueError(
                     "multilabel_classification requires either 'target_column' "
                     "(delimited labels) or 'target_columns' (list of binary label columns)."
+                )
+        elif self.task_type in {"anomaly_detection", "clustering"}:
+            # Target column is optional (unsupervised); if supplied, used only for evaluation.
+            return self
+        elif self.task_type == "learning_to_rank":
+            if not self.dataset.target_column or not self.dataset.group_column:
+                raise ValueError(
+                    "learning_to_rank requires both 'target_column' (relevance) and "
+                    "'group_column' (query/session ID)."
                 )
         elif not self.dataset.target_column:
             raise ValueError(f"target_column is required for task_type '{self.task_type}'.")

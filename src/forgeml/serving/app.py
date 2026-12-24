@@ -16,7 +16,13 @@ from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel, Field
 
-from forgeml.config import TABULAR_ADAPTERS
+from forgeml.config import (
+    ANOMALY_ADAPTERS,
+    CLUSTERING_ADAPTERS,
+    RANKING_ADAPTERS,
+    TABULAR_ADAPTERS,
+)
+from forgeml.trainers.tabular_trainer import score_ood_record
 
 HTTP_422 = getattr(status, "HTTP_422_UNPROCESSABLE_CONTENT", 422)
 
@@ -32,6 +38,8 @@ class PredictionEnvelope(BaseModel):
     feature_contributions: dict[str, float] | None = None
     heatmap_uri: str | None = None
     citations: list[str] | None = None
+    ood_score: float | None = None
+    ood_warnings: list[str] = Field(default_factory=list)
 
 
 class BatchPredictionResponse(BaseModel):
@@ -265,13 +273,15 @@ def _predict_single(bundle: LoadedModelBundle, payload: dict[str, Any]) -> Predi
         label_encoder = bundle.artifact.get("label_encoder")
         ml_classes: list[str] = bundle.artifact.get("multilabel_classes") or []
         feature_cols: list[str] = bundle.artifact["feature_columns"]
+        decision_threshold: float = float(bundle.artifact.get("decision_threshold") or 0.5)
+        ood_score, ood_warnings = score_ood_record(payload, bundle.artifact.get("ood_profile"))
 
         df = pd.DataFrame([{col: payload.get(col) for col in feature_cols}])
-        raw_pred = pipeline.predict(df)[0]
-
         probabilities: dict[str, float] | None = None
         confidence: float | None = None
+
         if task_type == "multilabel_classification":
+            raw_pred = pipeline.predict(df)[0]
             arr = np.asarray(raw_pred, dtype=int)
             prediction: Any = [ml_classes[j] for j in range(len(ml_classes)) if arr[j] == 1]
             if hasattr(pipeline, "predict_proba"):
@@ -291,6 +301,14 @@ def _predict_single(bundle: LoadedModelBundle, payload: dict[str, Any]) -> Predi
                 except Exception:
                     pass
         elif task_type == "classification":
+            probs_arr: np.ndarray | None = None
+            if hasattr(pipeline, "predict_proba"):
+                probs_arr = np.asarray(pipeline.predict_proba(df)[0], dtype=float)
+            if probs_arr is not None and len(probs_arr) == 2 and decision_threshold != 0.5:
+                raw_pred = int(probs_arr[1] >= decision_threshold)
+            else:
+                raw_pred = pipeline.predict(df)[0]
+
             if label_encoder is not None:
                 prediction = label_encoder.inverse_transform([raw_pred])[0]
                 if hasattr(prediction, "item"):
@@ -302,14 +320,14 @@ def _predict_single(bundle: LoadedModelBundle, payload: dict[str, Any]) -> Predi
                 prediction = raw_pred.item() if hasattr(raw_pred, "item") else raw_pred
                 class_labels = None
 
-            if hasattr(pipeline, "predict_proba"):
-                probs = np.asarray(pipeline.predict_proba(df)[0], dtype=float)
-                labels = class_labels or [str(i) for i in range(len(probs))]
+            if probs_arr is not None:
+                labels = class_labels or [str(i) for i in range(len(probs_arr))]
                 probabilities = {
-                    lbl: round(float(p), 6) for lbl, p in zip(labels, probs, strict=False)
+                    lbl: round(float(p), 6) for lbl, p in zip(labels, probs_arr, strict=False)
                 }
-                confidence = round(float(np.max(probs)), 6)
+                confidence = round(float(np.max(probs_arr)), 6)
         else:
+            raw_pred = pipeline.predict(df)[0]
             prediction = float(raw_pred)
 
         raw_contrib = bundle.eval_summary.get("feature_importance") or None
@@ -323,6 +341,51 @@ def _predict_single(bundle: LoadedModelBundle, payload: dict[str, Any]) -> Predi
             model_version=model_version,
             task_type=task_type,
             feature_contributions=feature_contributions,
+            ood_score=ood_score if bundle.artifact.get("ood_profile") else None,
+            ood_warnings=ood_warnings,
+        )
+
+    if adapter in ANOMALY_ADAPTERS + CLUSTERING_ADAPTERS + RANKING_ADAPTERS:
+        if bundle.artifact is None:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Model artifact missing for '{bundle.model_id}'.",
+            )
+        pipeline = bundle.artifact["pipeline"]
+        feature_cols = bundle.artifact["feature_columns"]
+        ood_score, ood_warnings = score_ood_record(payload, bundle.artifact.get("ood_profile"))
+        df = pd.DataFrame([{col: payload.get(col) for col in feature_cols}])
+        probabilities = None
+        confidence = None
+
+        if adapter in ANOMALY_ADAPTERS:
+            from forgeml.trainers.unsupervised_trainer import _anomaly_scores
+
+            X_t = pipeline.named_steps["preprocessor"].transform(df)
+            est = pipeline.named_steps["estimator"]
+            raw_p = int(est.predict(X_t)[0])
+            anom_s = float(_anomaly_scores(est, X_t)[0])
+            prediction = "anomaly" if raw_p == -1 else "normal"
+            probabilities = {"anomaly_score": round(anom_s, 6)}
+        elif adapter in CLUSTERING_ADAPTERS:
+            X_t = pipeline.named_steps["preprocessor"].transform(df)
+            est = pipeline.named_steps["estimator"]
+            prediction = int(est.predict(X_t)[0])
+            if hasattr(est, "predict_proba"):
+                probs_c = np.asarray(est.predict_proba(X_t)[0], dtype=float)
+                probabilities = {f"cluster_{i}": round(float(p), 6) for i, p in enumerate(probs_c)}
+                confidence = round(float(np.max(probs_c)), 6)
+        else:
+            prediction = round(float(pipeline.predict(df)[0]), 6)
+
+        return PredictionEnvelope(
+            prediction=prediction,
+            probabilities=probabilities,
+            confidence=confidence,
+            model_version=model_version,
+            task_type=task_type,
+            ood_score=ood_score if bundle.artifact.get("ood_profile") else None,
+            ood_warnings=ood_warnings,
         )
 
     if adapter == "qlora_sft":

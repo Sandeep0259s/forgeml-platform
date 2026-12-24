@@ -138,6 +138,26 @@ def run_promotion_gate(
         metric_deltas=metric_deltas,
     )
 
+    # Worst-slice guardrail: block promotion if any subgroup falls below min_slice_score
+    min_slice = config.evaluation.min_slice_score
+    worst = candidate_report.worst_slice
+    if decision.passed and min_slice is not None and worst is not None:
+        w_score = float(worst["score"])
+        violated = (
+            w_score < min_slice if config.evaluation.higher_is_better else w_score > min_slice
+        )
+        if violated:
+            decision = decision.model_copy(
+                update={
+                    "passed": False,
+                    "reason": (
+                        f"Worst-slice gate failed on {worst['column']}='{worst['value']}' "
+                        f"(n={worst['count']}): {worst['metric']}={w_score:.4f} violates "
+                        f"min_slice_score={min_slice:.4f}."
+                    ),
+                }
+            )
+
     if output_dir is not None:
         out_path = Path(output_dir)
         out_path.mkdir(parents=True, exist_ok=True)

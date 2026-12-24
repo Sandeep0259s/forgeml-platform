@@ -14,7 +14,7 @@ import joblib
 import pandas as pd
 from pydantic import BaseModel, Field
 
-from forgeml.config import TABULAR_ADAPTERS, RunConfig
+from forgeml.config import ALL_STRUCTURED_ADAPTERS, TABULAR_ADAPTERS, RunConfig
 from forgeml.evaluation.evaluator import EvaluationReport
 from forgeml.evaluation.gate import GateDecision
 from forgeml.trainers.base import DataBundle
@@ -363,7 +363,7 @@ def package_and_promote(
     model_artifact_dir = Path(stage_2_output.get("artifact_dir", ""))
     model_metadata: dict[str, Any] = {}
 
-    if config.adapter in TABULAR_ADAPTERS:
+    if config.adapter in ALL_STRUCTURED_ADAPTERS:
         src_joblib = Path(stage_2_output["exported_path"])
         dest_joblib = bundle_dir / "model.joblib"
         shutil.copy2(src_joblib, dest_joblib)
@@ -374,7 +374,7 @@ def package_and_promote(
             model_metadata = json.loads(meta_src.read_text(encoding="utf-8"))
             shutil.copy2(meta_src, bundle_dir / "model_metadata.json")
 
-        if config.export.format == "onnx":
+        if config.export.format == "onnx" and config.adapter in TABULAR_ADAPTERS:
             onnx_path, onnx_note = _try_export_onnx(
                 joblib_model_path=dest_joblib,
                 dest_onnx_path=bundle_dir / "model.onnx",
@@ -455,6 +455,7 @@ def package_and_promote(
         "primary_metric": eval_report.primary_metric,
         "primary_score": eval_report.primary_score,
         "higher_is_better": eval_report.higher_is_better,
+        "decision_threshold": eval_report.decision_threshold,
         "gate_passed": gate_decision.passed,
         "promoted": gate_decision.passed,
         "dataset_hash": data_bundle.dataset_hash,

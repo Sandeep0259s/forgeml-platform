@@ -521,6 +521,9 @@
                 <option value="classification">classification (Binary / Multiclass)</option>
                 <option value="multilabel_classification">multilabel_classification</option>
                 <option value="regression">regression</option>
+                <option value="anomaly_detection">anomaly_detection (Unsupervised)</option>
+                <option value="clustering">clustering (Unsupervised)</option>
+                <option value="learning_to_rank">learning_to_rank (NDCG / MRR)</option>
                 <option value="text_generation">text_generation</option>
                 <option value="image_classification">image_classification</option>
               </select>
@@ -829,6 +832,9 @@
                 <option value="classification">classification (Binary / Multiclass)</option>
                 <option value="multilabel_classification">multilabel_classification</option>
                 <option value="regression">regression</option>
+                <option value="anomaly_detection">anomaly_detection (Unsupervised)</option>
+                <option value="clustering">clustering (Unsupervised)</option>
+                <option value="learning_to_rank">learning_to_rank (NDCG / MRR)</option>
               </select>
             </div>
             <div>
@@ -961,14 +967,28 @@
                 <input type="number" id="trn-fs-topk" min="1" placeholder="(all)" />
               </div>
             </div>
-            <div class="grid-2" style="margin-top:10px;">
+            <div class="grid-3" style="margin-top:10px;">
               <div>
                 <label class="field-label">Primary Metric (blank = auto)</label>
-                <input type="text" id="trn-metric" placeholder="f1_macro / rmse" />
+                <input type="text" id="trn-metric" placeholder="f1_macro / f0_5 / f2 / smape / ndcg_at_10" />
               </div>
               <div>
-                <label class="field-label">Max Correlation Filter</label>
-                <input type="number" id="trn-fs-corr" value="0.98" step="0.02" min="0.5" max="1.0" />
+                <label class="field-label">Calibration &amp; Threshold Tuning</label>
+                <div style="display:flex; gap:8px; align-items:center;">
+                  <select id="trn-calibration" style="width:120px;">
+                    <option value="none">cal: none</option>
+                    <option value="sigmoid">sigmoid</option>
+                    <option value="isotonic">isotonic</option>
+                  </select>
+                  <label class="check-row" style="padding:0;"><input type="checkbox" id="trn-opt-thr" /> Auto-tune threshold</label>
+                </div>
+              </div>
+              <div>
+                <label class="field-label">Slice Columns &amp; Max Corr</label>
+                <div style="display:flex; gap:6px;">
+                  <input type="text" id="trn-slice-cols" placeholder="slice cols: country" />
+                  <input type="number" id="trn-fs-corr" value="0.98" step="0.02" min="0.5" max="1.0" style="width:76px;" />
+                </div>
               </div>
             </div>
           </div>
@@ -1831,6 +1851,9 @@ async function launchTournament() {
         max_correlation: parseFloat(document.getElementById('trn-fs-corr').value),
       },
       primary_metric: metricRaw || null,
+      calibration: document.getElementById('trn-calibration')?.value || 'none',
+      optimize_threshold: !!document.getElementById('trn-opt-thr')?.checked,
+      slice_columns: (document.getElementById('trn-slice-cols')?.value || '').split(',').map(s => s.trim()).filter(Boolean),
       max_minutes: parseFloat(document.getElementById('trn-max-min').value),
       promote_winner: document.getElementById('trn-promote').checked,
     };
@@ -2150,6 +2173,7 @@ function renderEnvelopeHtml(data) {
       <div class="kpi"><div class="kpi-label">Confidence</div><div class="kpi-value">${data.confidence !== null && data.confidence !== undefined ? (data.confidence*100).toFixed(2)+'%' : '-'}</div></div>
       <div class="kpi"><div class="kpi-label">Model Version</div><div class="kpi-value" style="font-size:15px;">${esc(data.model_version)}</div></div>
     </div>
+    ${data.ood_warnings && data.ood_warnings.length ? `<div class="alert alert-amber" style="margin-bottom:10px;"><strong>OOD / Shift Warning (score=${fmtNum(data.ood_score, 3)}):</strong> ${esc(data.ood_warnings.join('; '))}</div>` : (data.ood_score !== null && data.ood_score !== undefined ? `<div class="muted" style="font-size:12px; margin-bottom:8px;">In-distribution check: OOD score = <code>${fmtNum(data.ood_score, 3)}</code></div>` : '')}
     ${probs.length ? `<div class="card-title" style="font-size:13px; margin-bottom:6px;">Class Probabilities</div>` + probs.map(([k,v]) =>
       `<div class="bar-row"><div class="bar-label">${esc(k)}</div><div class="bar-track"><div class="bar-fill" style="width:${(v*100).toFixed(1)}%"></div></div><div class="bar-val">${(v*100).toFixed(1)}%</div></div>`).join('') : ''}
     ${contribs.length ? `<div class="card-title" style="font-size:13px; margin:12px 0 6px;">Top SHAP Feature Contributions</div>` + contribs.map(([k,v]) =>

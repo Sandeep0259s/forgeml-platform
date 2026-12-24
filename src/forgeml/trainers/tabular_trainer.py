@@ -30,13 +30,16 @@ from sklearn.linear_model import ElasticNet, Lasso, LogisticRegression, Ridge
 from sklearn.metrics import (
     accuracy_score,
     average_precision_score,
+    brier_score_loss,
     f1_score,
+    fbeta_score,
     hamming_loss,
     jaccard_score,
     log_loss,
     mean_absolute_error,
     r2_score,
     roc_auc_score,
+    roc_curve,
     root_mean_squared_error,
 )
 from sklearn.multioutput import MultiOutputClassifier
@@ -219,6 +222,109 @@ TABULAR_MODEL_CATALOG: dict[str, TabularModelSpec] = {
             "default": {"hidden_layer_sizes": [128, 64], "max_iter": 300, "alpha": 1e-3},
             "compact": {"hidden_layer_sizes": [64, 32], "max_iter": 300, "alpha": 1e-2},
         },
+    ),
+    # v2.2 Unsupervised Anomaly Detection
+    "isolation_forest": TabularModelSpec(
+        name="isolation_forest",
+        display_name="Isolation Forest",
+        family="Anomaly Detection",
+        supported_tasks=("anomaly_detection",),
+        needs_scaling=False,
+        presets={
+            "default": {"n_estimators": 200, "contamination": "auto"},
+            "strict_5pct": {"n_estimators": 200, "contamination": 0.05},
+        },
+    ),
+    "lof": TabularModelSpec(
+        name="lof",
+        display_name="Local Outlier Factor (LOF)",
+        family="Anomaly Detection",
+        supported_tasks=("anomaly_detection",),
+        needs_scaling=True,
+        presets={
+            "default": {"n_neighbors": 20, "contamination": "auto"},
+            "strict_5pct": {"n_neighbors": 20, "contamination": 0.05},
+        },
+    ),
+    "one_class_svm": TabularModelSpec(
+        name="one_class_svm",
+        display_name="One-Class SVM",
+        family="Anomaly Detection",
+        supported_tasks=("anomaly_detection",),
+        needs_scaling=True,
+        presets={"default": {"nu": 0.05, "kernel": "rbf"}},
+    ),
+    "autoencoder": TabularModelSpec(
+        name="autoencoder",
+        display_name="PyTorch Autoencoder",
+        family="Anomaly Detection (DL)",
+        supported_tasks=("anomaly_detection",),
+        needs_scaling=True,
+        presets={
+            "default": {"hidden_dim": 32, "latent_dim": 8, "epochs": 25, "contamination": 0.05}
+        },
+    ),
+    # v2.2 Unsupervised Clustering
+    "kmeans": TabularModelSpec(
+        name="kmeans",
+        display_name="K-Means Clustering",
+        family="Clustering",
+        supported_tasks=("clustering",),
+        needs_scaling=True,
+        presets={
+            "k_3": {"n_clusters": 3},
+            "k_4": {"n_clusters": 4},
+            "k_6": {"n_clusters": 6},
+        },
+    ),
+    "hdbscan": TabularModelSpec(
+        name="hdbscan",
+        display_name="HDBSCAN Density Clustering",
+        family="Clustering",
+        supported_tasks=("clustering",),
+        needs_scaling=True,
+        presets={"default": {"min_cluster_size": 10}, "coarse": {"min_cluster_size": 25}},
+    ),
+    "gmm": TabularModelSpec(
+        name="gmm",
+        display_name="Gaussian Mixture (GMM)",
+        family="Clustering",
+        supported_tasks=("clustering",),
+        needs_scaling=True,
+        presets={"k_3": {"n_components": 3}, "k_4": {"n_components": 4}},
+    ),
+    # v2.2 Learning-to-Rank
+    "xgb_ranker": TabularModelSpec(
+        name="xgb_ranker",
+        display_name="XGBoost Ranker (NDCG)",
+        family="Learning-to-Rank",
+        supported_tasks=("learning_to_rank",),
+        needs_scaling=False,
+        presets={"default": {"n_estimators": 200, "max_depth": 6, "learning_rate": 0.05}},
+    ),
+    "lgbm_ranker": TabularModelSpec(
+        name="lgbm_ranker",
+        display_name="LightGBM Ranker (LambdaRank)",
+        family="Learning-to-Rank",
+        supported_tasks=("learning_to_rank",),
+        needs_scaling=False,
+        presets={"default": {"n_estimators": 200, "num_leaves": 31, "learning_rate": 0.05}},
+    ),
+    "catboost_ranker": TabularModelSpec(
+        name="catboost_ranker",
+        display_name="CatBoost Ranker (YetiRank)",
+        family="Learning-to-Rank",
+        supported_tasks=("learning_to_rank",),
+        needs_scaling=False,
+        presets={"default": {"iterations": 250, "depth": 6, "learning_rate": 0.05}},
+    ),
+    "sklearn_ranker": TabularModelSpec(
+        name="sklearn_ranker",
+        display_name="HistGB Ranker (sklearn)",
+        family="Learning-to-Rank",
+        supported_tasks=("learning_to_rank",),
+        needs_scaling=False,
+        presets={"default": {"max_iter": 200, "max_depth": 6, "learning_rate": 0.05}},
     ),
 }
 
@@ -501,6 +607,36 @@ def build_tabular_estimator(
     raise ValueError(f"Unsupported tabular adapter '{config.adapter}'.")
 
 
+def _recall_at_fpr(y_true: np.ndarray, pos_prob: np.ndarray, max_fpr: float) -> float:
+    fpr, tpr, _ = roc_curve(y_true, pos_prob)
+    valid = tpr[fpr <= max_fpr]
+    return float(valid[-1]) if len(valid) else 0.0
+
+
+def _expected_cost(
+    y_true: np.ndarray,
+    y_pred: np.ndarray,
+    cost_matrix: dict[str, float] | Any,
+) -> float:
+    yt = np.asarray(y_true, dtype=int)
+    yp = np.asarray(y_pred, dtype=int)
+    fp = float(np.sum((yt == 0) & (yp == 1)))
+    fn = float(np.sum((yt == 1) & (yp == 0)))
+    tp = float(np.sum((yt == 1) & (yp == 1)))
+    tn = float(np.sum((yt == 0) & (yp == 0)))
+    if isinstance(cost_matrix, dict):
+        fp_c = float(cost_matrix.get("fp_cost", 1.0))
+        fn_c = float(cost_matrix.get("fn_cost", 1.0))
+        tp_b = float(cost_matrix.get("tp_benefit", 0.0))
+        tn_b = float(cost_matrix.get("tn_benefit", 0.0))
+    else:
+        fp_c = float(getattr(cost_matrix, "fp_cost", 1.0))
+        fn_c = float(getattr(cost_matrix, "fn_cost", 1.0))
+        tp_b = float(getattr(cost_matrix, "tp_benefit", 0.0))
+        tn_b = float(getattr(cost_matrix, "tn_benefit", 0.0))
+    return float((fp * fp_c + fn * fn_c - tp * tp_b - tn * tn_b) / max(len(yt), 1))
+
+
 def compute_tabular_metrics(
     *,
     y_true: np.ndarray,
@@ -508,6 +644,7 @@ def compute_tabular_metrics(
     y_proba: np.ndarray | None,
     task_type: str,
     n_classes: int | None,
+    cost_matrix: Any = None,
 ) -> dict[str, float]:
     """Compute comprehensive metrics for binary, multiclass, multilabel, and regression tasks."""
     if task_type == "regression":
@@ -522,6 +659,17 @@ def compute_tabular_metrics(
         if np.any(non_zero):
             metrics["mape"] = float(
                 np.mean(np.abs((y_t[non_zero] - y_p[non_zero]) / y_t[non_zero]))
+            )
+        denom = np.abs(y_t) + np.abs(y_p)
+        valid_smape = denom > 1e-8
+        if np.any(valid_smape):
+            metrics["smape"] = float(
+                100.0
+                * np.mean(2.0 * np.abs(y_p[valid_smape] - y_t[valid_smape]) / denom[valid_smape])
+            )
+        if np.all(y_t >= 0) and np.all(y_p >= -0.99):
+            metrics["rmsle"] = float(
+                root_mean_squared_error(np.log1p(y_t), np.log1p(np.maximum(y_p, 0.0)))
             )
         return metrics
 
@@ -541,6 +689,12 @@ def compute_tabular_metrics(
         "f1_macro": float(f1_score(y_true, y_pred, average="macro", zero_division=0)),
         "f1_weighted": float(f1_score(y_true, y_pred, average="weighted", zero_division=0)),
     }
+    if n_classes == 2:
+        metrics["f0_5"] = float(fbeta_score(y_true, y_pred, beta=0.5, zero_division=0))
+        metrics["f2"] = float(fbeta_score(y_true, y_pred, beta=2.0, zero_division=0))
+        if cost_matrix is not None:
+            metrics["expected_cost"] = _expected_cost(y_true, y_pred, cost_matrix)
+
     if y_proba is not None:
         labels = list(range(n_classes)) if n_classes else None
         with contextlib.suppress(ValueError):
@@ -550,6 +704,9 @@ def compute_tabular_metrics(
             with contextlib.suppress(ValueError):
                 metrics["roc_auc"] = float(roc_auc_score(y_true, pos_prob))
                 metrics["pr_auc"] = float(average_precision_score(y_true, pos_prob))
+                metrics["brier_score"] = float(brier_score_loss(y_true, pos_prob))
+                metrics["recall_at_1pct_fpr"] = _recall_at_fpr(y_true, pos_prob, 0.01)
+                metrics["recall_at_5pct_fpr"] = _recall_at_fpr(y_true, pos_prob, 0.05)
         elif n_classes and n_classes > 2 and y_proba.ndim == 2 and y_proba.shape[1] == n_classes:
             with contextlib.suppress(ValueError):
                 metrics["roc_auc_ovr"] = float(
@@ -561,6 +718,98 @@ def compute_tabular_metrics(
                     average_precision_score(y_bin, y_proba, average="macro")
                 )
     return metrics
+
+
+def optimize_binary_threshold(
+    y_true: np.ndarray,
+    pos_prob: np.ndarray,
+    *,
+    metric: str = "f1_macro",
+    cost_matrix: Any = None,
+) -> tuple[float, float]:
+    """Sweep probability thresholds on OOF/val split to optimize asymmetric metrics or cost."""
+    yt = np.asarray(y_true, dtype=int)
+    probs = np.asarray(pos_prob, dtype=float)
+    lower_is_better = metric in {"expected_cost", "log_loss", "brier_score"}
+    best_thr = 0.5
+    best_val = float("inf") if lower_is_better else -float("inf")
+
+    for thr in np.linspace(0.05, 0.95, 91):
+        yp = (probs >= thr).astype(int)
+        if metric == "expected_cost" and cost_matrix is not None:
+            score = _expected_cost(yt, yp, cost_matrix)
+        elif metric == "f0_5":
+            score = float(fbeta_score(yt, yp, beta=0.5, zero_division=0))
+        elif metric == "f2":
+            score = float(fbeta_score(yt, yp, beta=2.0, zero_division=0))
+        elif metric == "accuracy":
+            score = float(accuracy_score(yt, yp))
+        else:
+            score = float(f1_score(yt, yp, average="macro", zero_division=0))
+
+        is_better = score < best_val if lower_is_better else score > best_val
+        if is_better:
+            best_val = score
+            best_thr = float(round(thr, 4))
+    return best_thr, round(best_val, 6)
+
+
+def fit_ood_profile(df: pd.DataFrame, feature_columns: list[str]) -> dict[str, Any]:
+    """Fit a compact train-split feature distribution profile for fast inference OOD scoring."""
+    numeric_stats: dict[str, dict[str, float]] = {}
+    cat_vocab: dict[str, list[str]] = {}
+    for col in feature_columns:
+        if col not in df.columns:
+            continue
+        series = df[col].dropna()
+        if series.empty:
+            continue
+        if pd.api.types.is_numeric_dtype(series) and not pd.api.types.is_bool_dtype(series):
+            arr = series.to_numpy(dtype=float)
+            std = float(np.std(arr))
+            numeric_stats[col] = {
+                "mean": round(float(np.mean(arr)), 6),
+                "std": round(std if std > 1e-8 else 1.0, 6),
+                "p01": round(float(np.percentile(arr, 1)), 6),
+                "p99": round(float(np.percentile(arr, 99)), 6),
+            }
+        elif series.nunique() <= 500:
+            cat_vocab[col] = sorted(str(v) for v in series.unique().tolist())
+    return {"numeric": numeric_stats, "categorical": cat_vocab}
+
+
+def score_ood_record(
+    record: dict[str, Any], ood_profile: dict[str, Any] | None
+) -> tuple[float, list[str]]:
+    """Compute lightweight OOD score (0..1) and warning reasons for an inference payload."""
+    if not ood_profile:
+        return 0.0, []
+    z_scores: list[float] = []
+    reasons: list[str] = []
+    for col, stats in (ood_profile.get("numeric") or {}).items():
+        if col not in record or record[col] is None:
+            continue
+        try:
+            val = float(record[col])
+        except (TypeError, ValueError):
+            continue
+        z = abs(val - stats["mean"]) / max(stats["std"], 1e-8)
+        z_scores.append(z)
+        if (
+            z > 4.0
+            or val < stats["p01"] - 3.0 * stats["std"]
+            or val > stats["p99"] + 3.0 * stats["std"]
+        ):
+            reasons.append(f"{col}={val:.3g} (z={z:.1f} outside train range)")
+    for col, vocab in (ood_profile.get("categorical") or {}).items():
+        if col in record and record[col] is not None and str(record[col]) not in vocab:
+            reasons.append(f"{col}='{record[col]}' unseen in training data")
+            z_scores.append(5.0)
+    if not z_scores:
+        return 0.0, reasons
+    max_z = max(z_scores)
+    ood_score = round(float(1.0 - np.exp(-max_z / 2.5)), 4)
+    return ood_score, reasons[:5]
 
 
 class TabularTrainer(BaseTrainer):
@@ -586,6 +835,8 @@ class TabularTrainer(BaseTrainer):
         self.n_classes_: int | None = None
         self.multilabel_classes_: list[str] = []
         self.feature_selection_report_: dict[str, Any] = {}
+        self.decision_threshold_: float = 0.5
+        self.ood_profile_: dict[str, Any] = {}
 
     def _select_raw_features(self, df: pd.DataFrame) -> list[str]:
         ds = self.config.dataset
@@ -713,6 +964,25 @@ class TabularTrainer(BaseTrainer):
             with contextlib.suppress(Exception):
                 estimator.set_params(callbacks=None)
 
+        # Optional post-fit probability calibration (Platt sigmoid or Isotonic) strictly on train
+        cal_method = self.config.evaluation.calibration
+        if (
+            cal_method in {"sigmoid", "isotonic"}
+            and self.config.task_type == "classification"
+            and len(y_train) >= 15
+        ):
+            with contextlib.suppress(Exception):
+                min_cls = int(np.min(np.bincount(np.asarray(y_train, dtype=int))))
+                cv_cal = min(3, min_cls)
+                if cv_cal >= 2:
+                    cal_est = CalibratedClassifierCV(
+                        self._estimator_factory(self.config, **factory_kwargs),
+                        method=cal_method,
+                        cv=cv_cal,
+                    )
+                    cal_est.fit(X_train_t, y_train)
+                    estimator = cal_est
+
         pipeline = Pipeline([("preprocessor", feat_pipe), ("estimator", estimator)])
 
         loss_history: list[dict[str, float]] = []
@@ -807,6 +1077,30 @@ class TabularTrainer(BaseTrainer):
             )
             self.pipeline_ = pipeline
             self.feature_selection_report_ = self._extract_feature_report(pipeline)
+            if self.config.evaluation.ood_detection:
+                self.ood_profile_ = fit_ood_profile(X_train, self.feature_columns_)
+
+            # Automated binary decision-threshold tuning strictly on val split (if no CV tuned it)
+            if (
+                self.config.evaluation.optimize_threshold
+                and self.config.task_type == "classification"
+                and self.n_classes_ == 2
+                and X_val is not None
+                and y_val is not None
+                and hasattr(pipeline, "predict_proba")
+            ):
+                with contextlib.suppress(Exception):
+                    val_p = pipeline.predict_proba(X_val)[:, 1]
+                    thr_metric = (
+                        self.config.evaluation.threshold_metric
+                        or self.config.evaluation.primary_metric
+                    )
+                    self.decision_threshold_, _ = optimize_binary_threshold(
+                        y_val,
+                        val_p,
+                        metric=thr_metric,
+                        cost_matrix=self.config.evaluation.cost_matrix,
+                    )
         elapsed = round(time.perf_counter() - start, 4)
 
         metrics: dict[str, float] = {}
@@ -897,12 +1191,32 @@ class TabularTrainer(BaseTrainer):
         scored_mask = (
             (train_df["cv_fold"] >= 0).to_numpy() if is_ts else np.ones(len(train_df), dtype=bool)
         )
+        if (
+            self.config.evaluation.optimize_threshold
+            and self.config.task_type == "classification"
+            and self.n_classes_ == 2
+            and oof_proba is not None
+        ):
+            thr_metric = (
+                self.config.evaluation.threshold_metric or self.config.evaluation.primary_metric
+            )
+            self.decision_threshold_, _ = optimize_binary_threshold(
+                y_train[scored_mask],
+                oof_proba[scored_mask, 1],
+                metric=thr_metric,
+                cost_matrix=self.config.evaluation.cost_matrix,
+            )
+            oof_preds[scored_mask] = (oof_proba[scored_mask, 1] >= self.decision_threshold_).astype(
+                oof_preds.dtype
+            )
+
         raw = compute_tabular_metrics(
             y_true=y_train[scored_mask],
             y_pred=oof_preds[scored_mask],
             y_proba=oof_proba[scored_mask] if oof_proba is not None else None,
             task_type=self.config.task_type,
             n_classes=self.n_classes_,
+            cost_matrix=self.config.evaluation.cost_matrix,
         )
         return {f"cv_{k}": v for k, v in raw.items()}
 
@@ -916,17 +1230,26 @@ class TabularTrainer(BaseTrainer):
         df = data_bundle.splits[split]
         X = df[self.feature_columns_]
         y_true = self._encode_target(df, fit=False)
-        y_pred = self.pipeline_.predict(X)
         y_proba: np.ndarray | None = None
         if self.config.task_type == "classification" and hasattr(self.pipeline_, "predict_proba"):
             with contextlib.suppress(Exception):
                 y_proba = self.pipeline_.predict_proba(X)
+        if (
+            self.config.task_type == "classification"
+            and self.n_classes_ == 2
+            and y_proba is not None
+            and self.decision_threshold_ != 0.5
+        ):
+            y_pred = (y_proba[:, 1] >= self.decision_threshold_).astype(int)
+        else:
+            y_pred = self.pipeline_.predict(X)
         return compute_tabular_metrics(
             y_true=y_true,
             y_pred=y_pred,
             y_proba=y_proba,
             task_type=self.config.task_type,
             n_classes=self.n_classes_,
+            cost_matrix=self.config.evaluation.cost_matrix,
         )
 
     def predict(self, df: pd.DataFrame) -> dict[str, Any]:
@@ -935,7 +1258,19 @@ class TabularTrainer(BaseTrainer):
             raise RuntimeError(f"{self.config.adapter} must be fitted before calling predict().")
 
         X = df[self.feature_columns_]
-        raw_preds = self.pipeline_.predict(X)
+        probs_arr: np.ndarray | None = None
+        if self.config.task_type == "classification" and hasattr(self.pipeline_, "predict_proba"):
+            with contextlib.suppress(Exception):
+                probs_arr = self.pipeline_.predict_proba(X)
+        if (
+            self.config.task_type == "classification"
+            and self.n_classes_ == 2
+            and probs_arr is not None
+            and self.decision_threshold_ != 0.5
+        ):
+            raw_preds = (probs_arr[:, 1] >= self.decision_threshold_).astype(int)
+        else:
+            raw_preds = self.pipeline_.predict(X)
 
         if self.config.task_type == "multilabel_classification":
             arr = np.asarray(raw_preds, dtype=int)
@@ -1010,6 +1345,9 @@ class TabularTrainer(BaseTrainer):
             "run_id": self.config.run_id,
             "task_type": self.config.task_type,
             "feature_selection_report": self.feature_selection_report_,
+            "decision_threshold": self.decision_threshold_,
+            "calibration": self.config.evaluation.calibration,
+            "ood_profile": self.ood_profile_,
         }
         joblib.dump(bundle, model_path)
 
@@ -1029,6 +1367,8 @@ class TabularTrainer(BaseTrainer):
                     "target_columns": self.config.dataset.target_columns,
                     "classes": classes,
                     "feature_selection_report": self.feature_selection_report_,
+                    "decision_threshold": self.decision_threshold_,
+                    "calibration": self.config.evaluation.calibration,
                 },
                 indent=2,
             ),

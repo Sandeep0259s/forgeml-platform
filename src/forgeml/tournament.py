@@ -20,7 +20,9 @@ from sklearn.model_selection import (
 )
 
 from forgeml.config import (
+    CalibrationMethod,
     CleaningConfig,
+    CostMatrixConfig,
     DatasetConfig,
     EvaluationConfig,
     ExportConfig,
@@ -94,6 +96,11 @@ class TournamentRequest(BaseModel):
     feature_selection: FeatureSelectionConfig = Field(default_factory=FeatureSelectionConfig)
     primary_metric: str | None = None
     higher_is_better: bool | None = None
+    calibration: CalibrationMethod = "none"
+    optimize_threshold: bool = False
+    cost_matrix: CostMatrixConfig | None = None
+    slice_columns: list[str] = Field(default_factory=list)
+    min_slice_score: float | None = None
     max_minutes: float = Field(default=10.0, gt=0.1, le=120.0)
     seed: int = 42
     promote_winner: bool = True
@@ -137,9 +144,15 @@ class TournamentSummary(BaseModel):
     promotion_result: dict[str, Any] | None = None
 
 
-def _default_metric_for_task(task_type: str) -> tuple[str, bool]:
+def _default_metric_for_task(task_type: str, target_column: str | None = None) -> tuple[str, bool]:
     if task_type == "regression":
         return "rmse", False
+    if task_type == "clustering":
+        return "silhouette_score", True
+    if task_type == "learning_to_rank":
+        return "ndcg_at_10", True
+    if task_type == "anomaly_detection":
+        return ("pr_auc", True) if target_column else ("mean_anomaly_score", True)
     return "f1_macro", True
 
 
@@ -292,9 +305,25 @@ def run_auto_tournament(
     deadline = start_mono + req.max_minutes * 60.0
     set_global_seed(req.seed)
 
-    default_metric, default_hib = _default_metric_for_task(req.task_type)
+    default_metric, default_hib = _default_metric_for_task(req.task_type, req.target_column)
     primary_metric = req.primary_metric or default_metric
-    higher_is_better = default_hib if req.higher_is_better is None else req.higher_is_better
+    if req.higher_is_better is not None:
+        higher_is_better = req.higher_is_better
+    elif primary_metric in {
+        "rmse",
+        "mae",
+        "mape",
+        "smape",
+        "rmsle",
+        "log_loss",
+        "brier_score",
+        "hamming_loss",
+        "expected_cost",
+        "davies_bouldin",
+    }:
+        higher_is_better = False
+    else:
+        higher_is_better = default_hib
 
     if active_tracker is not None:
         active_tracker.start_stage(
@@ -440,6 +469,11 @@ def run_auto_tournament(
                 evaluation=EvaluationConfig(
                     primary_metric=primary_metric,
                     higher_is_better=higher_is_better,
+                    calibration=req.calibration,
+                    optimize_threshold=req.optimize_threshold,
+                    cost_matrix=req.cost_matrix,
+                    slice_columns=req.slice_columns,
+                    min_slice_score=req.min_slice_score,
                 ),
                 mlflow=MLflowConfig(
                     tracking_uri=tracking_uri,
@@ -579,6 +613,11 @@ def run_auto_tournament(
                 primary_metric=primary_metric,
                 min_improvement=0.0,
                 higher_is_better=higher_is_better,
+                calibration=req.calibration,
+                optimize_threshold=req.optimize_threshold,
+                cost_matrix=req.cost_matrix,
+                slice_columns=req.slice_columns,
+                min_slice_score=req.min_slice_score,
             ),
             export=ExportConfig(
                 format="joblib",
