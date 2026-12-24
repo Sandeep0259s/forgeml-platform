@@ -14,12 +14,15 @@ from sklearn.model_selection import (
     GroupShuffleSplit,
     KFold,
     StratifiedKFold,
+    TimeSeriesSplit,
     train_test_split,
 )
 
 from forgeml.config import CleaningConfig, RunConfig
 
 SUPPORTED_EXTENSIONS = {".csv", ".tsv", ".parquet", ".jsonl", ".ndjson", ".json"}
+REMOTE_SCHEMES = ("http://", "https://", "s3://", "gs://", "hf://")
+DUCKDB_LARGE_BYTES = 50 * 1024 * 1024  # 50 MB threshold for out-of-core DuckDB reads
 SPLIT_ALIASES: dict[str, tuple[str, ...]] = {
     "train": ("train", "training"),
     "val": ("val", "valid", "validation", "dev"),
@@ -41,8 +44,109 @@ class CleaningPreview(BaseModel):
     outlier_clipping_deferred_to_train: bool = False
 
 
-def load_dataframe(path: str | Path) -> pd.DataFrame:
-    """Load a tabular or JSONL dataset file into a pandas DataFrame."""
+def is_remote_uri(path: str | Path) -> bool:
+    s = str(path).lower()
+    return s.startswith(REMOTE_SCHEMES)
+
+
+def get_dataset_row_count(path: str | Path) -> int:
+    """Fast out-of-core row counter (DuckDB / Parquet metadata / byte-stream scan)."""
+    if is_remote_uri(path):
+        try:
+            import duckdb
+
+            q_path = str(path).replace("'", "''")
+            res = duckdb.sql(f"SELECT COUNT(*) FROM '{q_path}'").fetchone()
+            return int(res[0]) if res else 0
+        except Exception:
+            return len(load_dataframe(path))
+
+    file_path = Path(path)
+    if not file_path.exists() or not file_path.is_file():
+        raise FileNotFoundError(f"Dataset file not found: {file_path}")
+    suffix = file_path.suffix.lower()
+    if suffix == ".parquet":
+        try:
+            import pyarrow.parquet as pq
+
+            return int(pq.ParquetFile(file_path).metadata.num_rows)
+        except Exception:
+            pass
+    if suffix in {".csv", ".tsv", ".jsonl", ".ndjson"}:
+        with file_path.open("rb") as fh:
+            count = sum(buf.count(b"\n") for buf in iter(lambda: fh.read(1024 * 1024), b""))
+        return max(0, count - (1 if suffix in {".csv", ".tsv"} else 0))
+    return len(load_dataframe(file_path))
+
+
+def _load_with_duckdb(
+    source: str,
+    *,
+    suffix: str,
+    max_rows: int | None = None,
+    time_column: str | None = None,
+) -> pd.DataFrame | None:
+    """Load CSV/TSV/Parquet/JSONL out-of-core via DuckDB when installed."""
+    try:
+        import duckdb
+    except ImportError:
+        return None
+
+    escaped = source.replace("'", "''")
+    if suffix == ".tsv":
+        relation = f"read_csv_auto('{escaped}', delim='\\t', header=true, ignore_errors=false)"
+    elif suffix == ".csv":
+        relation = f"read_csv_auto('{escaped}', header=true)"
+    elif suffix == ".parquet":
+        relation = f"read_parquet('{escaped}')"
+    elif suffix in {".jsonl", ".ndjson"}:
+        relation = f"read_json_auto('{escaped}', format='newline_delimited')"
+    else:
+        return None
+
+    try:
+        con = duckdb.connect(":memory:")
+        if max_rows is not None and max_rows > 0:
+            if time_column:
+                tcol = time_column.replace('"', '""')
+                sql = (
+                    f'SELECT * FROM (SELECT * FROM {relation} ORDER BY "{tcol}" DESC '
+                    f'LIMIT {int(max_rows)}) sub ORDER BY "{tcol}" ASC'
+                )
+            else:
+                sql = f"SELECT * FROM {relation} USING SAMPLE {int(max_rows)} ROWS (reservoir, 42)"
+        else:
+            sql = f"SELECT * FROM {relation}"
+        df = con.execute(sql).fetchdf()
+        con.close()
+        return df
+    except Exception:
+        return None
+
+
+def load_dataframe(
+    path: str | Path,
+    *,
+    max_rows: int | None = None,
+    time_column: str | None = None,
+) -> pd.DataFrame:
+    """Load tabular/JSONL/Parquet data (out-of-core DuckDB for large files/max_rows/remote URIs)."""
+    raw_str = str(path)
+    if is_remote_uri(raw_str):
+        suffix = Path(raw_str.split("?")[0]).suffix.lower() or ".parquet"
+        ddb_df = _load_with_duckdb(
+            raw_str, suffix=suffix, max_rows=max_rows, time_column=time_column
+        )
+        if ddb_df is not None:
+            return ddb_df
+        if suffix == ".parquet":
+            df = pd.read_parquet(raw_str)
+        elif suffix == ".tsv":
+            df = pd.read_csv(raw_str, sep="\t", nrows=max_rows)
+        else:
+            df = pd.read_csv(raw_str, nrows=max_rows)
+        return df.iloc[:max_rows].reset_index(drop=True) if max_rows else df
+
     file_path = Path(path)
     if not file_path.exists():
         raise FileNotFoundError(f"Dataset file not found: {file_path}")
@@ -56,13 +160,47 @@ def load_dataframe(path: str | Path) -> pd.DataFrame:
             f"Supported formats: {sorted(SUPPORTED_EXTENSIONS)}"
         )
 
+    # Use DuckDB out-of-core engine automatically for multi-GB files, max_rows sampling, or Parquet
+    use_duckdb = (
+        max_rows is not None
+        or file_path.stat().st_size >= DUCKDB_LARGE_BYTES
+        or suffix == ".parquet"
+    )
+    if use_duckdb and suffix in {".csv", ".tsv", ".parquet"}:
+        ddb_df = _load_with_duckdb(
+            str(file_path), suffix=suffix, max_rows=max_rows, time_column=time_column
+        )
+        if ddb_df is not None:
+            return ddb_df
+
     try:
         if suffix == ".csv":
-            return pd.read_csv(file_path)
+            df = pd.read_csv(file_path, nrows=max_rows if not time_column else None)
+            if max_rows and len(df) > max_rows:
+                df = (
+                    df.sort_values(time_column).tail(max_rows).reset_index(drop=True)
+                    if time_column and time_column in df.columns
+                    else df.sample(n=max_rows, random_state=42).reset_index(drop=True)
+                )
+            return df
         if suffix == ".tsv":
-            return pd.read_csv(file_path, sep="\t")
+            df = pd.read_csv(file_path, sep="\t", nrows=max_rows if not time_column else None)
+            if max_rows and len(df) > max_rows:
+                df = (
+                    df.sort_values(time_column).tail(max_rows).reset_index(drop=True)
+                    if time_column and time_column in df.columns
+                    else df.sample(n=max_rows, random_state=42).reset_index(drop=True)
+                )
+            return df
         if suffix == ".parquet":
-            return pd.read_parquet(file_path)
+            df = pd.read_parquet(file_path)
+            if max_rows and len(df) > max_rows:
+                df = (
+                    df.sort_values(time_column).tail(max_rows).reset_index(drop=True)
+                    if time_column and time_column in df.columns
+                    else df.sample(n=max_rows, random_state=42).reset_index(drop=True)
+                )
+            return df
         if suffix in {".jsonl", ".ndjson"}:
             records: list[dict[str, Any]] = []
             with file_path.open("r", encoding="utf-8") as fh:
@@ -82,12 +220,15 @@ def load_dataframe(path: str | Path) -> pd.DataFrame:
                             f"got {type(parsed).__name__}."
                         )
                     records.append(parsed)
+                    if max_rows is not None and len(records) >= max_rows:
+                        break
             return pd.DataFrame(records)
         # .json
         with file_path.open("r", encoding="utf-8") as fh:
             data = json.load(fh)
         if isinstance(data, list):
-            return pd.DataFrame(data)
+            df = pd.DataFrame(data)
+            return df.iloc[:max_rows].reset_index(drop=True) if max_rows else df
         if isinstance(data, dict):
             return pd.DataFrame([data])
         raise ValueError(f"Unsupported JSON root type {type(data).__name__} in {file_path}.")
@@ -279,6 +420,74 @@ def preview_cleaning(
     return preview
 
 
+def add_causal_time_features(
+    df: pd.DataFrame,
+    *,
+    time_column: str,
+    target_column: str | None = None,
+    entity_id_column: str | None = None,
+    lags: list[int] | None = None,
+    rolling_windows: list[int] | None = None,
+) -> pd.DataFrame:
+    """Compute strictly causal (past-only) lag and rolling features sorted by time_column."""
+    lags = [int(k) for k in (lags or []) if int(k) >= 1]
+    windows = [int(w) for w in (rolling_windows or []) if int(w) >= 2]
+    if not lags and not windows:
+        return df
+
+    out = df.copy()
+    parsed_time = pd.to_datetime(out[time_column], errors="coerce")
+    out["_forgeml_sort_ts"] = parsed_time
+    sort_cols = (
+        [entity_id_column, "_forgeml_sort_ts"]
+        if entity_id_column and entity_id_column in out.columns
+        else ["_forgeml_sort_ts"]
+    )
+    out = out.sort_values(sort_cols, kind="mergesort").reset_index(drop=True)
+
+    # Candidate series for causal lags: numeric target (forecasting) or top numeric covariates
+    lag_cols: list[str] = []
+    if (
+        target_column
+        and target_column in out.columns
+        and pd.api.types.is_numeric_dtype(out[target_column])
+    ):
+        lag_cols.append(target_column)
+    if not lag_cols:
+        for col in out.columns:
+            if col in {time_column, entity_id_column, target_column, "_forgeml_sort_ts"}:
+                continue
+            if pd.api.types.is_numeric_dtype(out[col]) and not pd.api.types.is_bool_dtype(out[col]):
+                lag_cols.append(str(col))
+            if len(lag_cols) >= 3:
+                break
+
+    use_group = bool(entity_id_column and entity_id_column in out.columns)
+    for col in lag_cols:
+        series = out[col].astype(float)
+        if use_group:
+            grouped = out.groupby(entity_id_column, sort=False)[col]
+            for lag in lags:
+                out[f"{col}_lag_{lag}"] = grouped.shift(lag)
+            shifted = grouped.shift(1)
+            for w in windows:
+                out[f"{col}_roll_mean_{w}"] = shifted.groupby(
+                    out[entity_id_column], sort=False
+                ).transform(lambda s, win=w: s.rolling(win, min_periods=1).mean())
+                out[f"{col}_roll_std_{w}"] = shifted.groupby(
+                    out[entity_id_column], sort=False
+                ).transform(lambda s, win=w: s.rolling(win, min_periods=2).std())
+        else:
+            for lag in lags:
+                out[f"{col}_lag_{lag}"] = series.shift(lag)
+            shifted = series.shift(1)
+            for w in windows:
+                out[f"{col}_roll_mean_{w}"] = shifted.rolling(w, min_periods=1).mean()
+                out[f"{col}_roll_std_{w}"] = shifted.rolling(w, min_periods=2).std()
+
+    return out.drop(columns=["_forgeml_sort_ts"])
+
+
 def split_dataframe(df: pd.DataFrame, config: RunConfig) -> dict[str, pd.DataFrame]:
     """Split a cleaned single DataFrame according to config.dataset.split_strategy."""
     ds = config.dataset
@@ -373,6 +582,38 @@ def split_dataframe(df: pd.DataFrame, config: RunConfig) -> dict[str, pd.DataFra
         gkf = GroupKFold(n_splits=n_splits)
         folds = np.zeros(len(train_df), dtype=int)
         for fold_idx, (_, val_idx) in enumerate(gkf.split(train_df, groups=train_df[group_col])):
+            folds[val_idx] = fold_idx
+        train_df["cv_fold"] = folds
+        return {
+            "train": train_df,
+            "test": test_df,
+        }
+
+    if ds.split_strategy == "time_series_split":
+        time_col = ds.time_column
+        if not time_col or time_col not in df.columns:
+            raise ValueError(f"time_column '{time_col}' is required for time_series_split.")
+        ordered = df.copy()
+        ordered["_forgeml_ts"] = pd.to_datetime(ordered[time_col], errors="coerce")
+        if ordered["_forgeml_ts"].isna().all():
+            ordered["_forgeml_ts"] = ordered[time_col]
+        ordered = (
+            ordered.sort_values("_forgeml_ts", kind="mergesort")
+            .drop(columns=["_forgeml_ts"])
+            .reset_index(drop=True)
+        )
+
+        n_total = len(ordered)
+        n_test = max(1, int(round(n_total * ds.test_size)))
+        if n_total - n_test < 4:
+            raise ValueError("Not enough training rows before the chronological test holdout.")
+        train_df = ordered.iloc[: n_total - n_test].reset_index(drop=True)
+        test_df = ordered.iloc[n_total - n_test :].reset_index(drop=True)
+
+        n_splits = min(ds.n_splits, max(2, len(train_df) // 3 - 1))
+        tscv = TimeSeriesSplit(n_splits=n_splits)
+        folds = np.full(len(train_df), -1, dtype=int)
+        for fold_idx, (_, val_idx) in enumerate(tscv.split(train_df)):
             folds[val_idx] = fold_idx
         train_df["cv_fold"] = folds
         return {

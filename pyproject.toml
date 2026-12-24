@@ -49,6 +49,13 @@ serving = [
     "fastapi>=0.115",
     "uvicorn[standard]>=0.30",
 ]
+data = [
+    "duckdb>=1.1",
+    "polars>=1.0",
+]
+embeddings = [
+    "sentence-transformers>=3.0",
+]
 
 [project.scripts]
 forgeml = "forgeml.cli:app"

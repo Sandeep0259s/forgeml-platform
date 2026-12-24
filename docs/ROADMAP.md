@@ -1,57 +1,63 @@
 # ForgeML Platform Roadmap
 
-## v1 — Completed & Verified
-- **Guided Local MLOps Control Plane (Unified Port `5000` UI + CLI):**
-  - Automatic dataset profiler, Stage 1 split/leakage validator, Feature Audit (constant, high-missing, collinear, skewed, ID-like, group-column detection), and YAML compiler with diffs.
-  - Zero-leakage, train-only Feature Engineering & Feature Selection bundled inside exported serving pipelines (`auto`/standard/robust/minmax scaling, `log1p`/`yeo_johnson`, `onehot`/`ordinal`/`frequency`, datetime expansion, missingness indicators, `mutual_info`/`l1`/`model_importance`).
-  - **All 12 built-in supervised tabular model families** (`linear`, `naive_bayes`, `knn`, `svm`, `decision_tree`, `random_forest`, `extra_trees`, `gradient_boosting`, `xgboost`, `lightgbm`, `catboost`, `mlp`) + **unlimited custom models** (`adapter: "custom"` `class_path` + auto-discovered `custom_adapters/*.py` `BaseTrainer` plugins) + **Small LLM QLoRA 4-bit SFT** (`qlora_sft`).
-  - **All 4 tabular problem types:** Binary Classification, Multiclass Classification, Multi-Label Classification, and Regression.
-  - **Auto-Tournament Mode:** Fair multi-model, multi-preset / custom-grid, multi-split (`cv_5fold`, `cv_3fold`, `holdout_80_20`, `holdout_70_30`, `train_val_test_70_15_15`), group-aware anti-leakage benchmarking with live SSE leaderboard and automatic winner promotion.
-  - **Stage 3 Evaluation & Promotion Gate + Stage 4 Atomic Serving:** SHAP explainability, ROC/PR/Confusion/Per-Label-F1/Residual plots, strict HTTP 422 `schema.json` validation, MLflow SQLite tracking, and live `POST /predict/<model_id>`.
+## v1.0.0 — Completed, Tagged & Verified
+- Unified Dark/Light Control Plane on port `5000` (Experiments, Guided Setup Wizard, Auto-Tournament, Persistent Live SSE Monitor, Serving Playground, `prod/` Registry).
+- All 12 built-in supervised tabular model families + unlimited custom models (`adapter: "custom"` + `custom_adapters/*.py` plugins) + Small LLM QLoRA 4-bit SFT (`qlora_sft`).
+- Binary, Multiclass, Multi-Label, Regression, and Instruction SFT tasks.
+- Zero-leakage Feature Audit, Engineering & Selection bundled inside serving pipelines.
+- Fair multi-model, multi-param, multi-split Auto-Tournament (`cv_5fold`, `cv_3fold`, `holdout_80_20`, `holdout_70_30`, `train_val_test_70_15_15`, plus `GroupKFold`/`GroupShuffleSplit`).
+- 4-stage reproducible pipeline with hard leakage failure, SHAP/plots, baseline promotion gate, strict HTTP 422 serving, and atomic `prod/` hot-reload.
 
 ---
 
-## v2 — General-Purpose Real-World ML Platform (All 10 Production Pillars)
-Designed as **reusable YAML/UI platform primitives** (no one-off competition glue code), calibrated for local RTX 5070 Ti (12 GB VRAM) / 32 GB RAM (`conda` env `ml`):
+## v2 — Universal Predictive ML, Cloud Portability & Multi-Challenge Gauntlet
+*Goal: Solve any real-world non-generative ML problem directly from ForgeML YAML/UI without bespoke glue code, packaged for both local GPUs and cloud/containerized deployment.*
 
-### v2.1 — Rich Data, Text, Time-Series & Out-of-Core Engine
+### v2.1 — Rich Data, Free-Text/Multilingual, Time-Series Causality & Out-of-Core Engine
 1. **Native Free-Text & Multilingual Embedding Columns (`features.py`):**
-   - Auto-detect free-text columns (high cardinality + multi-word strings) inside the profiler.
-   - Train-only featurizers bundled into the serving pipeline: **TF-IDF (word + char n-grams + TruncatedSVD)** and **GPU Sentence-Transformers / multilingual embeddings** (handles English, Hindi, Tamil, French, etc.) — unlocking NLP-tabular hybrids, product pricing, ticket routing, and text matching out of the box.
+   - Auto-detect free-text columns (high cardinality + multi-word strings) during profiling.
+   - Train-only bundled text featurizers: **TF-IDF (word + char n-grams + TruncatedSVD)** (fast, CPU-safe) and optional **GPU Sentence-Transformers / multilingual embeddings** (English, Hindi, Tamil, French, etc.).
 2. **Time-Series & Temporal Causality (`time_column`):**
-   - Expanding & rolling **`TimeSeriesSplit`** (blocks future-into-past leakage in Stage 1).
-   - Declarative **lag, rolling-window, diff, and calendar/cyclical features** + multi-horizon forecasting & temporal Auto-Tournament.
+   - Chronological holdout + expanding/rolling **`TimeSeriesSplit`** (blocks future-into-past leakage in Stage 1).
+   - Declarative **lag, rolling-window, diff, and cyclical calendar features** + temporal Auto-Tournament.
 3. **Out-of-Core / Beyond-RAM Data Engine (10M–100M+ Rows):**
-   - Lazy/columnar **DuckDB + Polars + Parquet** ingestion and preprocessing backend so multi-GB tables stream cleanly without exhausting 32 GB RAM.
+   - Columnar **DuckDB / Polars / Parquet** ingestion & streaming sampling (plus remote `http://` / `s3://` / `hf://` dataset paths) so multi-GB tables run cleanly within 32 GB RAM.
 
-### v2.2 — Real-World Decision Quality: Asymmetric Costs, Calibration, Slices & New Problem Families
-4. **Asymmetric Costs, Custom Metrics, Calibration & Threshold Optimization:**
-   - First-class support for **$F_\beta$ ($F_{0.5}$, $F_2$), SMAPE, Recall@X%FPR, and custom cost/profit matrices** in evaluation, Auto-Tournament, and promotion gates.
+### v2.2 — Decision Quality & New Predictive Task Families
+4. **Asymmetric Costs, Custom Metrics, Calibration & Threshold Tuning:**
+   - First-class **$F_\beta$ ($F_{0.5}$, $F_2$), SMAPE, Recall@X%FPR, and custom cost/profit matrices** in evaluation, Auto-Tournament, and promotion gates.
    - Automatic **Platt / Isotonic probability calibration** and **OOF decision-threshold optimization** stored directly in the promoted `prod/` bundle.
-5. **Slice-Based Evaluation & Open-Set / OOD Generalization:**
-   - Per-subgroup evaluation tables & plots (by country, cohort, region, or time window) plus **worst-slice promotion guardrails** (prevents a 95% global model from shipping with 45% subgroup accuracy).
-   - Input OOD / unseen-category & distribution-shift scoring at inference time.
-6. **Unsupervised, Anomaly Detection & Weakly Labeled Tasks:**
-   - New task types: **`anomaly_detection`** (Isolation Forest, Local Outlier Factor, One-Class SVM, PyTorch Autoencoder) and **`clustering`** (K-Means, HDBSCAN, GMM) + uncertainty/active-learning sampling hooks for unlabeled or `<0.1%` rare-event data.
-7. **Ranking & Recommendation (`learning_to_rank`):**
-   - Pairwise/listwise ranking trainers (`XGBRanker`, `LGBMRanker`, `CatBoost YetiRank`) grouped by `query_id` / `session_id` / `entity_id`, optimizing **`NDCG@K`, `MRR`, `MAP@K`, and `Recall@K`**.
+5. **Slice-Based Evaluation & Open-Set / OOD Guardrails:**
+   - Per-subgroup evaluation tables & plots (country, cohort, region, time window) + **worst-slice promotion gate** + inference-time OOD scoring.
+6. **Unsupervised, Anomaly Detection & Clustering:**
+   - New tasks: **`anomaly_detection`** (Isolation Forest, LOF, One-Class SVM, PyTorch Autoencoder) and **`clustering`** (K-Means, HDBSCAN, GMM).
+7. **Learning-to-Rank (`learning_to_rank`):**
+   - Pairwise/listwise ranking trainers (`XGBRanker`, `LGBMRanker`, `CatBoost YetiRank`) optimizing **`NDCG@K`, `MRR`, `MAP@K`, `Recall@K`**.
 
-### v2.3 — Multi-Table Relational, Two-Stage Retrieval & True Multimodal
-8. **Multi-Table Relational Joins & Generic Two-Stage `Retrieve → Rerank` Pipelines:**
-   - Declarative YAML multi-table joins and temporal/group aggregations (DuckDB/Polars) for fraud (users + txns + devices), healthcare (patients + labs + visits), and e-commerce.
-   - Reusable **Stage 0 Blocking / Candidate Generation** primitive (**FAISS ANN + BM25 / TF-IDF hybrid retrieval** + pairwise similarity featurizer) feeding directly into ForgeML's tabular/ranking trainers — solving Entity Resolution, Search, and Recommendations with zero bespoke glue scripts.
-9. **True Vision & Multimodal Fusion (`timm_vision` + `multimodal_fusion`):**
-   - Image classification/regression via `timm` (ConvNeXt, EfficientNet, Swin, ViT) with Grad-CAM saliency plots and ONNX/TorchScript export.
-   - Unified **Multimodal Fusion** combining tabular + text embeddings + image embeddings (e.g., product pricing, medical imaging + EHR + clinical notes).
+### v2.3 — Multi-Table Relational, Two-Stage Retrieval & Vision/Multimodal
+8. **Declarative Multi-Table Joins & Generic Two-Stage `Retrieve → Rerank` Pipelines:**
+   - YAML-configured DuckDB multi-table joins & group/temporal aggregations (fraud, EHR, e-commerce).
+   - Reusable **Stage 0 Blocking / Candidate Generation** (**FAISS ANN + BM25 / TF-IDF hybrid retrieval** + pairwise similarity featurizer) feeding directly into tabular/ranking trainers.
+9. **Vision (`timm_vision`) & Unified Multimodal Fusion (`multimodal_fusion`):**
+   - Image classification/regression via `timm` (ConvNeXt, EfficientNet, Swin, ViT) with Grad-CAM saliency maps and ONNX/TorchScript export.
+   - Unified tabular + text + image multimodal fusion trainer.
 
-### v2.4 — HPO, Ensembling & Post-Deployment Production Reality
-10. **Bayesian HPO (Optuna), Stacking Ensembles & Post-Deployment Lifecycle Ops:**
-    - Automated **Optuna / Hyperband** tuning on top Auto-Tournament finalists + stacking/blending meta-learners.
-    - **Latency & Throughput Promotion Gate** (`p95`/`p99` ms budget alongside offline accuracy).
-    - **Drift Monitoring & Continuous Training (CT):** Live prediction logging, KS/PSI/Evidently data & concept drift detection on `prod/`, delayed-label feedback ingestion, and automated Prefect retraining triggers.
-    - **Production Serving Gateway:** Canary/shadow traffic splitting, instant A/B rollback, telemetry, and auto-generated Model Cards.
+### v2.4 — HPO, Ensembling, Live Drift Ops & Cloud/Container Portability
+10. **Optuna Bayesian HPO & Stacking/Blending Ensembles** on Auto-Tournament finalists.
+11. **Production SLA & Drift CT:** **p99 Latency Promotion Gate**, live prediction logging, KS/PSI/Evidently drift detection, and automated Prefect retraining triggers.
+12. **Containerization & Cloud-Ready Deployment (Any Device / Any Cloud):**
+    - Production **CPU + CUDA GPU Dockerfiles** and one-command `docker-compose.yml` (Control Plane + Serving API + MLflow + persistent volumes) so anyone can run ForgeML on any machine or cloud GPU VM (AWS/GCP/Azure/RunPod).
+    - **Env-configurable Cloud Storage & Tracking:** Seamless switch from local `sqlite:///mlflow.db` + `prod/` to remote Postgres/MLflow and **S3 / GCS / MinIO** object stores via `FORGEML_*` env vars, plus optional API key auth for cloud exposure.
+
+### v2.5 — Rolling World ML Challenge Gauntlet (`docs/BENCHMARKS.md`)
+- Systematically benchmark ForgeML v2 across **10+ diverse real-world ML challenges** (Amazon ER 2026, Amazon Multimodal Pricing 2025, Time-Series Demand/Energy Forecasting, Fraud/Imbalanced Cost, Medical Screening $F_2$, Search Learning-to-Rank, Unsupervised Cyber/Industrial Anomaly Detection, Multi-Table Credit Default, NLP-Tabular Ticket/Review Prediction, Vision Classification, etc.).
+- After each solved challenge: record results & newly discovered gaps in `docs/BENCHMARKS.md`, add missing general-purpose primitives to ForgeML, and **prune raw challenge datasets** to keep local storage clean.
 
 ---
 
-## v3 — Generative Vision / Image Generation
-- Fine-tuning & serving diffusion / image-generation adapters (e.g., SDXL / Flux LoRA / DreamBooth) calibrated for 12 GB VRAM with prompt-safety guardrails and visual evaluation grids.
+## v3 — Generative AI, Frontier Modalities & Distributed Enterprise Scale
+- **Image Generation & Editing:** Diffusion / SDXL / Flux **LoRA & DreamBooth** fine-tuning calibrated for 12 GB VRAM, visual evaluation grids, prompt safety guardrails, and serving.
+- **Advanced LLM Workflows:** Preference alignment (**DPO / GRPO**), RAG evaluation harness, and quantized **GGUF / llama.cpp / vLLM** production serving.
+- **Audio & Video Modalities:** Speech/audio classification, Whisper fine-tuning, and video frame+audio pipelines.
+- **Human-in-the-Loop Active Learning UI:** Uncertainty sampling queue + built-in labeling UI for unlabeled/cold-start datasets.
+- **Enterprise Serving & Distributed Scale-Out:** Canary/shadow traffic splitting, instant A/B rollback, auto-generated Model Cards, Kubernetes/Helm charts, and multi-GPU / Ray cluster execution.

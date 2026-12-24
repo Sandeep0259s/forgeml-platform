@@ -336,7 +336,7 @@
     <div class="brand">
       <span class="brand-mark">F</span>
       <span>ForgeML</span>
-      <span class="brand-tag">v1</span>
+      <span class="brand-tag">v2</span>
     </div>
     <nav class="nav">
       <div class="nav-section">Workspace</div>
@@ -557,6 +557,33 @@
               <select id="wiz-group-col"><option value="">(none)</option></select>
             </div>
           </div>
+          <div class="grid-4" style="margin-top:12px;">
+            <div>
+              <label class="field-label">Time Column (optional causal time-series)</label>
+              <select id="wiz-time-col"><option value="">(none)</option></select>
+            </div>
+            <div>
+              <label class="field-label">Max Rows Cap (optional out-of-core DuckDB)</label>
+              <input type="number" id="wiz-max-rows" min="10" placeholder="(all rows)" />
+            </div>
+            <div>
+              <label class="field-label">Free-Text / Multilingual Strategy</label>
+              <select id="wiz-fe-text" onchange="compileWizardYaml(false)">
+                <option value="auto">auto (detect text -> TF-IDF word+char)</option>
+                <option value="tfidf_char">tfidf_char (word + char n-grams + SVD)</option>
+                <option value="tfidf">tfidf (word n-grams + SVD)</option>
+                <option value="embeddings">embeddings (GPU Sentence-Transformers)</option>
+                <option value="none">none (treat as categorical)</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label">Causal Time Lags / Rolling (e.g. 1,7 | 3,7)</label>
+              <div style="display:flex; gap:6px;">
+                <input type="text" id="wiz-fe-lags" placeholder="lags: 1,7" onchange="compileWizardYaml(false)" />
+                <input type="text" id="wiz-fe-rolls" placeholder="roll: 3,7" onchange="compileWizardYaml(false)" />
+              </div>
+            </div>
+          </div>
           <div class="row-actions" style="margin-top:14px;">
             <button class="btn btn-primary" id="btn-profile" onclick="runWizardProfile()">Inspect Dataset & Auto-Recommend</button>
             <span id="wiz-profile-status" class="muted"></span>
@@ -632,6 +659,7 @@
                     <option value="train_val_test">train_val_test</option>
                     <option value="stratified_kfold">stratified_kfold</option>
                     <option value="group_kfold">group_kfold</option>
+                    <option value="time_series_split">time_series_split (chronological)</option>
                     <option value="pre_split">pre_split</option>
                   </select>
                 </div>
@@ -820,12 +848,38 @@
               <input type="text" id="trn-group-col" placeholder="(none)" list="trn-col-list" />
             </div>
             <div>
-              <label class="field-label">Search Depth (Hyperparameter Presets)</label>
-              <select id="trn-depth">
-                <option value="fast">fast (1 preset / model)</option>
-                <option value="balanced" selected>balanced (2 presets / model)</option>
-                <option value="thorough">thorough (all presets / model)</option>
+              <label class="field-label">Time Column (optional causal split)</label>
+              <input type="text" id="trn-time-col" placeholder="(none)" list="trn-col-list" />
+            </div>
+            <div>
+              <label class="field-label">Search Depth &amp; Max Rows</label>
+              <div style="display:flex; gap:6px;">
+                <select id="trn-depth">
+                  <option value="fast">fast</option>
+                  <option value="balanced" selected>balanced</option>
+                  <option value="thorough">thorough</option>
+                </select>
+                <input type="number" id="trn-max-rows" min="10" placeholder="Max rows" style="width:110px;" />
+              </div>
+            </div>
+          </div>
+          <div class="grid-3" style="margin-top:10px;">
+            <div>
+              <label class="field-label">Free-Text / Multilingual Strategy</label>
+              <select id="trn-fe-text">
+                <option value="auto">auto (TF-IDF word+char)</option>
+                <option value="tfidf_char">tfidf_char</option>
+                <option value="tfidf">tfidf</option>
+                <option value="embeddings">embeddings (GPU)</option>
+                <option value="none">none</option>
               </select>
+            </div>
+            <div>
+              <label class="field-label">Causal Lags / Rolling (when Time Col set)</label>
+              <div style="display:flex; gap:6px;">
+                <input type="text" id="trn-fe-lags" placeholder="lags: 1,7" />
+                <input type="text" id="trn-fe-rolls" placeholder="roll: 3,7" />
+              </div>
             </div>
             <div>
               <label class="field-label">Time Budget (min) &amp; Promotion</label>
@@ -879,6 +933,8 @@
               <label class="check-row"><input type="checkbox" class="trn-split-cb" value="holdout_80_20" /> 80 / 20 Holdout (<code>holdout_80_20</code>)</label>
               <label class="check-row"><input type="checkbox" class="trn-split-cb" value="holdout_70_30" checked /> 70 / 30 Holdout (<code>holdout_70_30</code>)</label>
               <label class="check-row"><input type="checkbox" class="trn-split-cb" value="train_val_test_70_15_15" /> 70 / 15 / 15 Split (<code>train_val_test_70_15_15</code>)</label>
+              <label class="check-row"><input type="checkbox" class="trn-split-cb" value="time_series_cv" /> Expanding Time-Series CV (<code>time_series_cv</code>)</label>
+              <label class="check-row"><input type="checkbox" class="trn-split-cb" value="time_holdout_80_20" /> Chronological 80/20 (<code>time_holdout_80_20</code>)</label>
             </div>
             <div class="grid-3">
               <div>
@@ -1419,9 +1475,11 @@ async function runWizardProfile() {
     const cols = data.profile.columns.map(c => c.name);
     const tSel = document.getElementById('wiz-target-col');
     const gSel = document.getElementById('wiz-group-col');
+    const tmSel = document.getElementById('wiz-time-col');
     if (!existingTarget || !cols.includes(existingTarget)) {
       tSel.innerHTML = cols.map((c,i) => `<option value="${esc(c)}" ${i===cols.length-1?'selected':''}>${esc(c)}</option>`).join('');
       gSel.innerHTML = '<option value="">(none)</option>' + cols.map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join('');
+      tmSel.innerHTML = '<option value="">(none)</option>' + cols.map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join('');
       if (data.profile.candidate_group_columns.length) gSel.value = data.profile.candidate_group_columns[0];
       return runWizardProfile();
     }
@@ -1452,8 +1510,12 @@ function renderWizardProfile(data) {
   const fa = p.feature_audit;
   const hiMissEntries = Object.entries((fa && fa.high_missing_columns) || {});
   const skewEntries = Object.entries((fa && fa.skewed_columns) || {});
-  if (fa && ((fa.constant_columns || []).length || hiMissEntries.length || (fa.high_correlation_pairs || []).length || skewEntries.length)) {
+  const txtCols = (fa && fa.text_columns) || [];
+  const dtCols = (fa && fa.datetime_columns) || [];
+  if (fa && ((fa.constant_columns || []).length || hiMissEntries.length || (fa.high_correlation_pairs || []).length || skewEntries.length || txtCols.length || dtCols.length)) {
     const bullets = [];
+    if (txtCols.length) bullets.push(`Free-Text / Multilingual columns (${txtCols.length}): <code>${esc(txtCols.join(', '))}</code> (auto TF-IDF / GPU embeddings)`);
+    if (dtCols.length) bullets.push(`Datetime columns (${dtCols.length}): <code>${esc(dtCols.join(', '))}</code> (cyclical calendar + optional time-series split)`);
     if ((fa.constant_columns || []).length) bullets.push(`Constant/near-zero variance columns (${fa.constant_columns.length}): <code>${esc(fa.constant_columns.join(', '))}</code>`);
     if (hiMissEntries.length) bullets.push(`High-missing columns (${hiMissEntries.length}): ${hiMissEntries.map(([c, r]) => `<code>${esc(c)} (${(r*100).toFixed(0)}%)</code>`).join(', ')}`);
     if ((fa.high_correlation_pairs || []).length) bullets.push(`Highly collinear pairs (${fa.high_correlation_pairs.length}): ${fa.high_correlation_pairs.slice(0,5).map(x => `<code>${esc(x.col_a)} ~ ${esc(x.col_b)} (r=${x.corr})</code>`).join(', ')}`);
@@ -1545,6 +1607,8 @@ function collectWizardPayload(save=false) {
   const targetColsRaw = (document.getElementById('wiz-target-cols')?.value || '').trim();
   const targetCols = targetColsRaw ? targetColsRaw.split(',').map(s => s.trim()).filter(Boolean) : [];
   const topKRaw = (document.getElementById('wiz-fs-topk')?.value || '').trim();
+  const maxRowsRaw = (document.getElementById('wiz-max-rows')?.value || '').trim();
+  const parseInts = txt => (txt || '').split(',').map(s => parseInt(s.trim(), 10)).filter(n => !Number.isNaN(n) && n > 0);
   return {
     run_id: document.getElementById('wiz-run-id').value.trim(),
     model_id: document.getElementById('wiz-model-id').value.trim(),
@@ -1555,6 +1619,8 @@ function collectWizardPayload(save=false) {
     target_columns: targetCols,
     label_delimiter: document.getElementById('wiz-label-delim')?.value || ',',
     group_column: document.getElementById('wiz-group-col').value || null,
+    time_column: document.getElementById('wiz-time-col')?.value || null,
+    max_rows: maxRowsRaw ? parseInt(maxRowsRaw, 10) : null,
     split_strategy: document.getElementById('wiz-split-strategy').value,
     test_size: parseFloat(document.getElementById('wiz-test-size').value),
     val_size: parseFloat(document.getElementById('wiz-val-size').value),
@@ -1571,6 +1637,9 @@ function collectWizardPayload(save=false) {
       categorical_encoding: document.getElementById('wiz-fe-cat').value,
       extract_datetime: document.getElementById('wiz-fe-datetime').checked,
       add_missing_indicators: document.getElementById('wiz-fe-miss-ind').checked,
+      text_strategy: document.getElementById('wiz-fe-text')?.value || 'auto',
+      time_lags: parseInts(document.getElementById('wiz-fe-lags')?.value),
+      rolling_windows: parseInts(document.getElementById('wiz-fe-rolls')?.value),
     },
     feature_selection: {
       drop_constant: document.getElementById('wiz-fs-const').checked,
@@ -1732,6 +1801,8 @@ async function launchTournament() {
     const targetColumns = tColsRaw ? tColsRaw.split(',').map(s => s.trim()).filter(Boolean) : [];
     const topKRaw = (document.getElementById('trn-fs-topk').value || '').trim();
     const metricRaw = document.getElementById('trn-metric').value.trim();
+    const trnMaxRowsRaw = (document.getElementById('trn-max-rows')?.value || '').trim();
+    const parseInts = txt => (txt || '').split(',').map(s => parseInt(s.trim(), 10)).filter(n => !Number.isNaN(n) && n > 0);
 
     const payload = {
       dataset_path: document.getElementById('trn-dataset-path').value.trim(),
@@ -1741,6 +1812,8 @@ async function launchTournament() {
       target_columns: targetColumns,
       label_delimiter: document.getElementById('trn-label-delim').value || ',',
       group_column: document.getElementById('trn-group-col').value.trim() || null,
+      time_column: (document.getElementById('trn-time-col')?.value || '').trim() || null,
+      max_rows: trnMaxRowsRaw ? parseInt(trnMaxRowsRaw, 10) : null,
       models,
       custom_models: customModels,
       depth: document.getElementById('trn-depth').value,
@@ -1748,6 +1821,9 @@ async function launchTournament() {
       split_schemes: splitSchemes,
       feature_engineering: {
         scaling: document.getElementById('trn-fe-scaling').value,
+        text_strategy: document.getElementById('trn-fe-text')?.value || 'auto',
+        time_lags: parseInts(document.getElementById('trn-fe-lags')?.value),
+        rolling_windows: parseInts(document.getElementById('trn-fe-rolls')?.value),
       },
       feature_selection: {
         method: document.getElementById('trn-fs-method').value,

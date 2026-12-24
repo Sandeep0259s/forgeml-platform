@@ -16,11 +16,18 @@ TaskType = Literal[
     "text_generation",
     "image_classification",
 ]
-SplitStrategy = Literal["train_val_test", "stratified_kfold", "group_kfold", "pre_split"]
+SplitStrategy = Literal[
+    "train_val_test",
+    "stratified_kfold",
+    "group_kfold",
+    "time_series_split",
+    "pre_split",
+]
 MissingStrategy = Literal["none", "drop", "median", "mean", "most_frequent"]
 ScalingStrategy = Literal["auto", "none", "standard", "robust", "minmax"]
 SkewTransform = Literal["none", "log1p", "yeo_johnson"]
 CategoricalEncoding = Literal["onehot", "ordinal", "frequency"]
+TextStrategy = Literal["auto", "tfidf", "tfidf_char", "embeddings", "none"]
 FeatureSelectionMethod = Literal["none", "mutual_info", "l1", "model_importance"]
 ExportFormat = Literal["joblib", "onnx", "gguf", "torchscript"]
 
@@ -80,6 +87,21 @@ class DatasetConfig(BaseModel):
         min_length=1,
         description="Optional entity/patient ID column to prevent group leakage across splits.",
     )
+    time_column: str | None = Field(
+        default=None,
+        min_length=1,
+        description="Optional timestamp/date column for chronological splits and causal lags.",
+    )
+    entity_id_column: str | None = Field(
+        default=None,
+        min_length=1,
+        description="Optional entity/series ID column for grouped panel time-series lags.",
+    )
+    max_rows: int | None = Field(
+        default=None,
+        ge=10,
+        description="Optional out-of-core row cap (DuckDB/Polars sampling for multi-GB datasets).",
+    )
     split_strategy: SplitStrategy = Field(default="train_val_test")
     train_path: str | None = Field(
         default=None,
@@ -106,6 +128,8 @@ class DatasetConfig(BaseModel):
             raise ValueError("test_size + val_size must be strictly less than 1.0.")
         if self.split_strategy == "group_kfold" and not self.group_column:
             raise ValueError("group_column is required when split_strategy is 'group_kfold'.")
+        if self.split_strategy == "time_series_split" and not self.time_column:
+            raise ValueError("time_column is required when split_strategy is 'time_series_split'.")
         if self.split_strategy != "pre_split" and any(
             (self.train_path, self.val_path, self.test_path)
         ):
@@ -141,7 +165,16 @@ class FeatureEngineeringConfig(BaseModel):
     categorical_encoding: CategoricalEncoding = "onehot"
     rare_category_min_freq: float = Field(default=0.01, ge=0.0, lt=0.5)
     extract_datetime: bool = True
+    cyclical_datetime: bool = True
     add_missing_indicators: bool = False
+    text_strategy: TextStrategy = "auto"
+    text_columns: list[str] = Field(default_factory=list)
+    text_svd_components: int = Field(default=24, ge=2, le=256)
+    text_embedding_model: str = Field(
+        default="sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+    )
+    time_lags: list[int] = Field(default_factory=list)
+    rolling_windows: list[int] = Field(default_factory=list)
 
 
 class FeatureSelectionConfig(BaseModel):

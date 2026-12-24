@@ -51,6 +51,7 @@ class ProfileRequest(BaseModel):
     adapter: AdapterName = "xgboost_clf"
     task_type: TaskType = "classification"
     vram_gb: float = 12.0
+    max_rows: int | None = None
 
 
 class CleaningPreviewRequest(BaseModel):
@@ -58,6 +59,7 @@ class CleaningPreviewRequest(BaseModel):
     cleaning: CleaningConfig = Field(default_factory=CleaningConfig)
     target_column: str | None = None
     group_column: str | None = None
+    max_rows: int | None = None
 
 
 class CompileOrRunRequest(BaseModel):
@@ -72,6 +74,9 @@ class CompileOrRunRequest(BaseModel):
     prompt_column: str | None = None
     messages_column: str | None = None
     group_column: str | None = None
+    time_column: str | None = None
+    entity_id_column: str | None = None
+    max_rows: int | None = None
     split_strategy: str | None = None
     test_size: float | None = None
     val_size: float | None = None
@@ -133,7 +138,12 @@ def create_studio_router(
     """Create API router for Studio Wizard, MLflow Explorer, and Prod Registry."""
     router = APIRouter(prefix="/api", tags=["studio"])
     store = ModelBundleStore(prod_dir)
-    job_registry = RunProgressRegistry(history_path=eval_dir.parent / "jobs_history.json")
+    hist_path = (
+        eval_dir.parent / "jobs_history.json"
+        if prod_dir.resolve() == Path("prod").resolve()
+        else prod_dir.parent / "jobs_history.json"
+    )
+    job_registry = RunProgressRegistry(history_path=hist_path)
 
     @router.get("/models/catalog")
     def api_model_catalog(task_type: str | None = None) -> dict[str, Any]:
@@ -165,6 +175,7 @@ def create_studio_router(
                 req.dataset_path,
                 target_column=req.target_column,
                 group_column=req.group_column,
+                max_rows=req.max_rows,
             )
             rec = recommend_configuration(
                 profile,
@@ -177,6 +188,7 @@ def create_studio_router(
                 cleaning=rec.cleaning,
                 target_column=req.target_column,
                 group_column=req.group_column or rec.suggested_group_column,
+                max_rows=req.max_rows,
             )
         except FileNotFoundError as exc:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
@@ -198,6 +210,7 @@ def create_studio_router(
                 cleaning=req.cleaning,
                 target_column=req.target_column,
                 group_column=req.group_column,
+                max_rows=req.max_rows,
             )
         except Exception as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
@@ -208,6 +221,7 @@ def create_studio_router(
             req.dataset_path,
             target_column=req.target_column,
             group_column=req.group_column,
+            max_rows=req.max_rows,
         )
         rec = recommend_configuration(
             profile,
@@ -222,6 +236,7 @@ def create_studio_router(
             cleaning=effective_cleaning,
             target_column=req.target_column,
             group_column=effective_group,
+            max_rows=req.max_rows,
         )
         compiled = compile_run_config(
             run_id=req.run_id,
@@ -234,6 +249,9 @@ def create_studio_router(
             prompt_column=req.prompt_column,
             messages_column=req.messages_column,
             group_column=effective_group,
+            time_column=req.time_column,
+            entity_id_column=req.entity_id_column,
+            max_rows=req.max_rows,
             split_strategy=req.split_strategy,
             test_size=req.test_size,
             val_size=req.val_size,

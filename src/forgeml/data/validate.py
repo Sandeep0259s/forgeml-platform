@@ -16,8 +16,10 @@ from pydantic import BaseModel, Field
 from forgeml.config import RunConfig
 from forgeml.data.clean import (
     CleaningPreview,
+    add_causal_time_features,
     apply_stage1_cleaning,
     discover_splits,
+    is_remote_uri,
     load_dataframe,
     split_dataframe,
 )
@@ -172,6 +174,10 @@ def _validate_required_columns(df: pd.DataFrame, config: RunConfig, split_label:
 
     if ds.group_column:
         required.append(ds.group_column)
+    if ds.time_column:
+        required.append(ds.time_column)
+    if ds.entity_id_column:
+        required.append(ds.entity_id_column)
 
     missing_cols = [col for col in required if col not in df.columns]
     if missing_cols:
@@ -201,13 +207,20 @@ def validate_and_prepare_splits(
 ) -> tuple[dict[str, pd.DataFrame], ValidationReport]:
     """Execute Stage 1: hash, schema check, leakage detection, cleaning, and splitting."""
     ds = config.dataset
-    discovered = discover_splits(
-        ds.path,
-        train_path=ds.train_path,
-        val_path=ds.val_path,
-        test_path=ds.test_path,
-    )
-    dataset_hash, dvc_tracked = compute_dataset_hash(list(discovered.values()))
+    if is_remote_uri(ds.path) and not ds.train_path:
+        discovered: dict[str, Path | str] = {"all": ds.path}
+        dataset_hash, dvc_tracked = (
+            f"uri:{hashlib.sha256(ds.path.encode()).hexdigest()[:16]}",
+            False,
+        )
+    else:
+        discovered = discover_splits(
+            ds.path,
+            train_path=ds.train_path,
+            val_path=ds.val_path,
+            test_path=ds.test_path,
+        )
+        dataset_hash, dvc_tracked = compute_dataset_hash([Path(p) for p in discovered.values()])
     errors: list[str] = []
     warnings: list[str] = []
     if not dvc_tracked:
@@ -219,12 +232,41 @@ def validate_and_prepare_splits(
     splits: dict[str, pd.DataFrame] = {}
 
     if ds.split_strategy == "pre_split" or "all" not in discovered:
-        raw_splits = {name: load_dataframe(path) for name, path in discovered.items()}
+        raw_splits = {
+            name: load_dataframe(path, max_rows=ds.max_rows, time_column=ds.time_column)
+            for name, path in discovered.items()
+        }
         if "train" not in raw_splits:
             found_splits = sorted(raw_splits.keys())
             errors.append(f"Pre-split dataset must include a 'train' split; found {found_splits}.")
         for name, frame in raw_splits.items():
             errors.extend(_validate_required_columns(frame, config, name))
+
+        # Check temporal causality across pre-split train -> val -> test when time_column is set
+        if not errors and ds.time_column:
+            ts_bounds: dict[str, tuple[pd.Timestamp, pd.Timestamp]] = {}
+            for name, frame in raw_splits.items():
+                parsed = pd.to_datetime(frame[ds.time_column], errors="coerce").dropna()
+                if not parsed.empty:
+                    ts_bounds[name] = (parsed.min(), parsed.max())
+            if (
+                "train" in ts_bounds
+                and "test" in ts_bounds
+                and ts_bounds["train"][1] > ts_bounds["test"][0]
+            ):
+                errors.append(
+                    f"Temporal leakage detected on '{ds.time_column}': train max "
+                    f"({ts_bounds['train'][1]}) is after test min ({ts_bounds['test'][0]})."
+                )
+            if (
+                "train" in ts_bounds
+                and "val" in ts_bounds
+                and ts_bounds["train"][1] > ts_bounds["val"][0]
+            ):
+                errors.append(
+                    f"Temporal leakage detected on '{ds.time_column}': train max "
+                    f"({ts_bounds['train'][1]}) is after val min ({ts_bounds['val'][0]})."
+                )
 
         # Check schema alignment across splits
         if len(raw_splits) > 1:
@@ -265,7 +307,7 @@ def validate_and_prepare_splits(
             splits[name] = cleaned
             cleaning_summaries[name] = preview.model_dump()
     else:
-        raw_df = load_dataframe(discovered["all"])
+        raw_df = load_dataframe(discovered["all"], max_rows=ds.max_rows, time_column=ds.time_column)
         errors.extend(_validate_required_columns(raw_df, config, "all"))
         if errors:
             raise DataValidationError("; ".join(errors), issues=errors)
@@ -276,6 +318,17 @@ def validate_and_prepare_splits(
             target_column=ds.target_column,
             group_column=ds.group_column,
         )
+        if ds.time_column and (
+            config.feature_engineering.time_lags or config.feature_engineering.rolling_windows
+        ):
+            cleaned_df = add_causal_time_features(
+                cleaned_df,
+                time_column=ds.time_column,
+                target_column=ds.target_column,
+                entity_id_column=ds.entity_id_column,
+                lags=config.feature_engineering.time_lags,
+                rolling_windows=config.feature_engineering.rolling_windows,
+            )
         cleaning_summaries["all"] = preview.model_dump()
         if isinstance(preview, CleaningPreview) and preview.imputation_deferred_to_train:
             warnings.append(

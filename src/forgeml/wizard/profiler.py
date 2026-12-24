@@ -12,9 +12,12 @@ from pydantic import BaseModel, Field
 
 from forgeml.config import CleaningConfig
 from forgeml.data.clean import (
+    DUCKDB_LARGE_BYTES,
     CleaningPreview,
     count_exact_duplicates,
     discover_splits,
+    get_dataset_row_count,
+    is_remote_uri,
     load_dataframe,
     preview_cleaning,
 )
@@ -71,6 +74,8 @@ class DatasetProfile(BaseModel):
     target_column: str | None = None
     group_column: str | None = None
     candidate_group_columns: list[str] = Field(default_factory=list)
+    candidate_time_columns: list[str] = Field(default_factory=list)
+    profiled_sample_rows: int | None = None
     class_distribution: dict[str, int] = Field(default_factory=dict)
     minority_class_ratio: float | None = None
     is_small_cohort: bool = False
@@ -152,14 +157,18 @@ def profile_dataset(
     train_path: str | None = None,
     val_path: str | None = None,
     test_path: str | None = None,
+    max_rows: int | None = None,
 ) -> DatasetProfile:
-    """Inspect a dataset file or split directory and report schema, split, and quality issues."""
-    discovered = discover_splits(
-        dataset_path,
-        train_path=train_path,
-        val_path=val_path,
-        test_path=test_path,
-    )
+    """Inspect a dataset file or split directory (with out-of-core sampling for multi-GB files)."""
+    if is_remote_uri(dataset_path) and not train_path:
+        discovered: dict[str, Path | str] = {"all": str(dataset_path)}
+    else:
+        discovered = discover_splits(
+            dataset_path,
+            train_path=train_path,
+            val_path=val_path,
+            test_path=test_path,
+        )
     issues: list[ProfileIssue] = []
 
     if "all" in discovered:
@@ -195,17 +204,43 @@ def profile_dataset(
             )
         )
 
-    frames: dict[str, pd.DataFrame] = {
-        name: load_dataframe(path) for name, path in discovered.items()
-    }
-    split_row_counts = {name: len(df) for name, df in frames.items()}
+    frames: dict[str, pd.DataFrame] = {}
+    split_row_counts: dict[str, int] = {}
+    sampled_rows_used: int | None = None
+    for name, path in discovered.items():
+        large_file = (
+            isinstance(path, Path) and path.exists() and path.stat().st_size >= DUCKDB_LARGE_BYTES
+        ) or is_remote_uri(path)
+        eff_limit = max_rows if max_rows is not None else (50_000 if large_file else None)
+        df_loaded = load_dataframe(path, max_rows=eff_limit)
+        frames[name] = df_loaded
+        if large_file and eff_limit is not None:
+            exact_n = get_dataset_row_count(path)
+            split_row_counts[name] = exact_n
+            sampled_rows_used = (sampled_rows_used or 0) + len(df_loaded)
+        else:
+            split_row_counts[name] = len(df_loaded)
+
     combined = (
         frames["all"] if "all" in frames else pd.concat(list(frames.values()), ignore_index=True)
     )
-    total_rows = len(combined)
+    total_rows = sum(split_row_counts.values())
+    sample_len = len(combined)
 
     first_file = next(iter(discovered.values()))
-    file_format = first_file.suffix.lower().lstrip(".") or "unknown"
+    file_format = Path(str(first_file).split("?")[0]).suffix.lower().lstrip(".") or "unknown"
+
+    if sampled_rows_used is not None and total_rows > sampled_rows_used:
+        issues.append(
+            ProfileIssue(
+                severity="info",
+                code="out_of_core_sampled",
+                message=(
+                    f"Large dataset ({total_rows:,} total rows) profiled out-of-core on a "
+                    f"{sampled_rows_used:,}-row sample via DuckDB/streaming."
+                ),
+            )
+        )
 
     if total_rows == 0:
         issues.append(
@@ -218,7 +253,7 @@ def profile_dataset(
     for col in combined.columns:
         series = combined[col]
         missing_count = int(series.isna().sum())
-        missing_ratio = float(missing_count / total_rows) if total_rows > 0 else 0.0
+        missing_ratio = float(missing_count / sample_len) if sample_len > 0 else 0.0
         try:
             n_unique = int(series.nunique(dropna=True))
         except TypeError:
@@ -412,6 +447,29 @@ def profile_dataset(
                 ),
             )
         )
+    if feat_audit.text_columns:
+        issues.append(
+            ProfileIssue(
+                severity="info",
+                code="free_text_features",
+                message=(
+                    f"Free-text / multilingual column(s) detected: "
+                    f"{', '.join(feat_audit.text_columns[:5])}. "
+                    "ForgeML will automatically featurize via TF-IDF (word+char) or GPU embeddings."
+                ),
+            )
+        )
+    if feat_audit.datetime_columns:
+        issues.append(
+            ProfileIssue(
+                severity="info",
+                code="datetime_columns",
+                message=(
+                    f"Datetime column(s) detected: {', '.join(feat_audit.datetime_columns[:5])}. "
+                    "Set time_column + time_series_split for causal forecasting / temporal tasks."
+                ),
+            )
+        )
 
     return DatasetProfile(
         dataset_path=str(dataset_path),
@@ -429,6 +487,8 @@ def profile_dataset(
         target_column=target_column,
         group_column=group_column,
         candidate_group_columns=candidate_group_cols,
+        candidate_time_columns=feat_audit.datetime_columns,
+        profiled_sample_rows=sampled_rows_used,
         class_distribution=class_dist,
         minority_class_ratio=minority_ratio,
         is_small_cohort=is_small_cohort,
@@ -446,17 +506,25 @@ def preview_dataset_cleaning(
     train_path: str | None = None,
     val_path: str | None = None,
     test_path: str | None = None,
+    max_rows: int | None = None,
 ) -> dict[str, CleaningPreview]:
     """Preview Stage 1 cleaning row counts across discovered splits without mutating files."""
-    discovered = discover_splits(
-        dataset_path,
-        train_path=train_path,
-        val_path=val_path,
-        test_path=test_path,
-    )
+    if is_remote_uri(dataset_path) and not train_path:
+        discovered: dict[str, Path | str] = {"all": str(dataset_path)}
+    else:
+        discovered = discover_splits(
+            dataset_path,
+            train_path=train_path,
+            val_path=val_path,
+            test_path=test_path,
+        )
     previews: dict[str, CleaningPreview] = {}
     for name, path in discovered.items():
-        df = load_dataframe(path)
+        large_file = (
+            isinstance(path, Path) and path.exists() and path.stat().st_size >= DUCKDB_LARGE_BYTES
+        ) or is_remote_uri(path)
+        eff_limit = max_rows if max_rows is not None else (50_000 if large_file else None)
+        df = load_dataframe(path, max_rows=eff_limit)
         previews[name] = preview_cleaning(
             df,
             cleaning=cleaning,

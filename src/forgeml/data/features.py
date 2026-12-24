@@ -8,9 +8,12 @@ from typing import Any
 import numpy as np
 import pandas as pd
 from pydantic import BaseModel, Field
+from scipy import sparse
 from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.compose import ColumnTransformer
+from sklearn.decomposition import TruncatedSVD
 from sklearn.ensemble import ExtraTreesClassifier, ExtraTreesRegressor
+from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.feature_selection import mutual_info_classif, mutual_info_regression
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import Lasso, LogisticRegression
@@ -42,6 +45,48 @@ class FeatureAuditReport(BaseModel):
     id_like_columns: list[str] = Field(default_factory=list)
     high_correlation_pairs: list[dict[str, Any]] = Field(default_factory=list)
     skewed_columns: dict[str, float] = Field(default_factory=dict)
+    text_columns: list[str] = Field(default_factory=list)
+    datetime_columns: list[str] = Field(default_factory=list)
+
+
+_ST_MODEL_CACHE: dict[str, Any] = {}
+
+
+def _is_datetime_series(series: pd.Series) -> bool:
+    if pd.api.types.is_datetime64_any_dtype(series):
+        return True
+    if pd.api.types.is_object_dtype(series) or pd.api.types.is_string_dtype(series):
+        sample = series.dropna().astype(str).iloc[:30]
+        if sample.empty:
+            return False
+        if sample.str.match(r"^\d{4}[-/]\d{1,2}[-/]\d{1,2}").mean() >= 0.8:
+            parsed = pd.to_datetime(sample, errors="coerce")
+            return bool(parsed.notna().mean() >= 0.8)
+    return False
+
+
+def detect_free_text_columns(df: pd.DataFrame, candidate_cols: list[str]) -> list[str]:
+    """Detect free-text / natural-language columns (multi-word or long high-cardinality strings)."""
+    text_cols: list[str] = []
+    for col in candidate_cols:
+        if col not in df.columns:
+            continue
+        series = df[col]
+        if not (pd.api.types.is_object_dtype(series) or pd.api.types.is_string_dtype(series)):
+            continue
+        if _is_datetime_series(series):
+            continue
+        non_null = series.dropna().astype(str)
+        if non_null.empty:
+            continue
+        sample = non_null.iloc[:500]
+        avg_words = float(sample.str.split().str.len().mean())
+        avg_chars = float(sample.str.len().mean())
+        n_uniq = int(sample.nunique())
+        uniq_ratio = n_uniq / max(len(sample), 1)
+        if (avg_words >= 2.3 and n_uniq >= 10) or (avg_chars >= 28.0 and uniq_ratio >= 0.05):
+            text_cols.append(str(col))
+    return text_cols
 
 
 def audit_features(
@@ -115,12 +160,17 @@ def audit_features(
                     )
         corr_pairs.sort(key=lambda x: -x["corr"])
 
+    dt_cols = [c for c in feature_cols if _is_datetime_series(df[c])]
+    txt_cols = detect_free_text_columns(df, [c for c in feature_cols if c not in set(dt_cols)])
+
     return FeatureAuditReport(
         constant_columns=constant_cols,
         high_missing_columns=high_missing,
         id_like_columns=id_like,
         high_correlation_pairs=corr_pairs[:25],
         skewed_columns=skewed,
+        text_columns=txt_cols,
+        datetime_columns=dt_cols,
     )
 
 
@@ -200,28 +250,25 @@ class FrequencyEncoder(BaseEstimator, TransformerMixin):
 
 
 class DatetimeExpander(BaseEstimator, TransformerMixin):
-    """Expand datetime columns into year/month/day/dayofweek numeric features."""
+    """Expand datetime columns into calendar and cyclical sin/cos numeric features."""
 
-    def __init__(self, enabled: bool = True) -> None:
+    def __init__(self, enabled: bool = True, cyclical: bool = True) -> None:
         self.enabled = enabled
+        self.cyclical = cyclical
 
     def fit(self, X: pd.DataFrame, y: Any = None) -> DatetimeExpander:
         self.datetime_cols_: list[str] = []
+        self.has_hour_: dict[str, bool] = {}
         if not self.enabled or not isinstance(X, pd.DataFrame):
             return self
         for col in X.columns:
             series = X[col]
-            if pd.api.types.is_datetime64_any_dtype(series):
+            if _is_datetime_series(series):
                 self.datetime_cols_.append(str(col))
-            elif pd.api.types.is_object_dtype(series) or pd.api.types.is_string_dtype(series):
-                sample = series.dropna().astype(str).iloc[:30]
-                if sample.empty:
-                    continue
-                # Only attempt parse if strings look date-like (avoid false positives on pure text)
-                if sample.str.match(r"^\d{4}[-/]\d{1,2}[-/]\d{1,2}").mean() >= 0.8:
-                    parsed = pd.to_datetime(sample, errors="coerce")
-                    if parsed.notna().mean() >= 0.8:
-                        self.datetime_cols_.append(str(col))
+                dt = pd.to_datetime(series.dropna().iloc[:200], errors="coerce")
+                self.has_hour_[str(col)] = bool(
+                    not dt.empty and (dt.dt.hour.nunique() > 1 or (dt.dt.hour != 0).any())
+                )
         return self
 
     def transform(self, X: pd.DataFrame) -> pd.DataFrame:
@@ -236,8 +283,160 @@ class DatetimeExpander(BaseEstimator, TransformerMixin):
             out[f"{col}_month"] = dt.dt.month.astype(float)
             out[f"{col}_day"] = dt.dt.day.astype(float)
             out[f"{col}_dayofweek"] = dt.dt.day_of_week.astype(float)
+            if self.cyclical:
+                month_rad = 2.0 * np.pi * dt.dt.month.fillna(1).astype(float) / 12.0
+                dow_rad = 2.0 * np.pi * dt.dt.day_of_week.fillna(0).astype(float) / 7.0
+                out[f"{col}_month_sin"] = np.sin(month_rad)
+                out[f"{col}_month_cos"] = np.cos(month_rad)
+                out[f"{col}_dow_sin"] = np.sin(dow_rad)
+                out[f"{col}_dow_cos"] = np.cos(dow_rad)
+            if self.has_hour_.get(col, False):
+                hour = dt.dt.hour.fillna(0).astype(float)
+                out[f"{col}_hour"] = hour
+                if self.cyclical:
+                    hour_rad = 2.0 * np.pi * hour / 24.0
+                    out[f"{col}_hour_sin"] = np.sin(hour_rad)
+                    out[f"{col}_hour_cos"] = np.cos(hour_rad)
             out = out.drop(columns=[col])
         return out
+
+
+class TextColumnFeaturizer(BaseEstimator, TransformerMixin):
+    """Train-only free-text / multilingual featurizer (TF-IDF word/char + SVD or embeddings)."""
+
+    def __init__(
+        self,
+        *,
+        strategy: str = "tfidf_char",
+        n_components: int = 24,
+        embedding_model: str = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+        seed: int = 42,
+    ) -> None:
+        self.strategy = strategy
+        self.n_components = n_components
+        self.embedding_model = embedding_model
+        self.seed = seed
+
+    def _get_st_model(self) -> Any:
+        if self.embedding_model not in _ST_MODEL_CACHE:
+            from sentence_transformers import SentenceTransformer
+
+            _ST_MODEL_CACHE[self.embedding_model] = SentenceTransformer(self.embedding_model)
+        return _ST_MODEL_CACHE[self.embedding_model]
+
+    def _encode_column_texts(self, texts: list[str], col_state: dict[str, Any]) -> np.ndarray:
+        mode = col_state["mode"]
+        if mode == "embeddings":
+            model = self._get_st_model()
+            emb = np.asarray(
+                model.encode(
+                    texts, batch_size=64, show_progress_bar=False, normalize_embeddings=True
+                ),
+                dtype=np.float32,
+            )
+            svd = col_state.get("svd")
+            dense = svd.transform(emb) if svd is not None else emb
+        else:
+            mats = [col_state["word_vec"].transform(texts)]
+            if "char_vec" in col_state:
+                mats.append(col_state["char_vec"].transform(texts))
+            X_sp = sparse.hstack(mats, format="csr") if len(mats) > 1 else mats[0]
+            svd = col_state.get("svd")
+            dense = svd.transform(X_sp) if svd is not None else X_sp.toarray()
+
+        char_len = np.array([len(t) for t in texts], dtype=float).reshape(-1, 1)
+        word_cnt = np.array([len(t.split()) for t in texts], dtype=float).reshape(-1, 1)
+        return np.hstack([np.asarray(dense, dtype=float), char_len, word_cnt])
+
+    def fit(self, X: Any, y: Any = None) -> TextColumnFeaturizer:
+        df = pd.DataFrame(X)
+        self.col_names_ = [str(c) for c in df.columns]
+        self.col_states_: list[dict[str, Any]] = []
+        self.out_names_: list[str] = []
+
+        for col_idx, col_name in enumerate(self.col_names_):
+            texts = df.iloc[:, col_idx].fillna("").astype(str).tolist()
+            mode = self.strategy
+            if mode == "embeddings":
+                try:
+                    model = self._get_st_model()
+                    emb = np.asarray(
+                        model.encode(
+                            texts, batch_size=64, show_progress_bar=False, normalize_embeddings=True
+                        ),
+                        dtype=np.float32,
+                    )
+                    svd: TruncatedSVD | None = None
+                    out_dim = emb.shape[1]
+                    if emb.shape[1] > self.n_components and len(texts) > self.n_components + 2:
+                        svd = TruncatedSVD(n_components=self.n_components, random_state=self.seed)
+                        svd.fit(emb)
+                        out_dim = self.n_components
+                    self.col_states_.append({"mode": "embeddings", "svd": svd, "dim": out_dim})
+                    self.out_names_.extend([f"{col_name}_emb_{i}" for i in range(out_dim)])
+                    self.out_names_.extend([f"{col_name}_char_len", f"{col_name}_word_cnt"])
+                    continue
+                except Exception:
+                    mode = "tfidf_char"
+
+            word_vec = TfidfVectorizer(
+                ngram_range=(1, 2),
+                max_features=4000,
+                sublinear_tf=True,
+                token_pattern=r"(?u)\b\w+\b",
+            )
+            try:
+                Xw = word_vec.fit_transform(texts)
+            except ValueError:
+                word_vec = TfidfVectorizer(
+                    analyzer="char_wb", ngram_range=(2, 4), max_features=2000
+                )
+                Xw = word_vec.fit_transform([t or "_" for t in texts])
+
+            state: dict[str, Any] = {"mode": mode, "word_vec": word_vec}
+            X_sp = Xw
+            if mode == "tfidf_char":
+                char_vec = TfidfVectorizer(
+                    analyzer="char_wb",
+                    ngram_range=(3, 5),
+                    max_features=4000,
+                    sublinear_tf=True,
+                )
+                with contextlib.suppress(ValueError):
+                    Xc = char_vec.fit_transform(texts)
+                    state["char_vec"] = char_vec
+                    X_sp = sparse.hstack([Xw, Xc], format="csr")
+
+            max_k = min(self.n_components, X_sp.shape[1] - 1, max(1, len(texts) - 1))
+            if max_k >= 2 and X_sp.shape[1] > max_k:
+                svd_t = TruncatedSVD(n_components=max_k, random_state=self.seed)
+                svd_t.fit(X_sp)
+                state["svd"] = svd_t
+                out_dim = max_k
+            else:
+                state["svd"] = None
+                out_dim = int(X_sp.shape[1])
+
+            state["dim"] = out_dim
+            self.col_states_.append(state)
+            self.out_names_.extend([f"{col_name}_txt_{i}" for i in range(out_dim)])
+            self.out_names_.extend([f"{col_name}_char_len", f"{col_name}_word_cnt"])
+
+        return self
+
+    def transform(self, X: Any) -> np.ndarray:
+        df = pd.DataFrame(X)
+        blocks = [
+            self._encode_column_texts(
+                df.iloc[:, idx].fillna("").astype(str).tolist(),
+                state,
+            )
+            for idx, state in enumerate(self.col_states_)
+        ]
+        return np.hstack(blocks) if blocks else np.zeros((len(df), 0), dtype=float)
+
+    def get_feature_names_out(self, input_features: Any = None) -> np.ndarray:
+        return np.asarray(self.out_names_, dtype=object)
 
 
 class TrainOnlyColumnFilter(BaseEstimator, TransformerMixin):
@@ -476,7 +675,10 @@ class AdaptiveColumnPreprocessor(BaseEstimator, TransformerMixin):
         return "standard" if self.adapter_name in SCALE_SENSITIVE_ADAPTERS else "none"
 
     def fit(self, X: pd.DataFrame, y: Any = None) -> AdaptiveColumnPreprocessor:
-        self.dt_expander_ = DatetimeExpander(enabled=self.feature_engineering.extract_datetime)
+        self.dt_expander_ = DatetimeExpander(
+            enabled=self.feature_engineering.extract_datetime,
+            cyclical=self.feature_engineering.cyclical_datetime,
+        )
         X_dt = self.dt_expander_.fit_transform(pd.DataFrame(X))
 
         self.col_filter_ = TrainOnlyColumnFilter(
@@ -494,9 +696,19 @@ class AdaptiveColumnPreprocessor(BaseEstimator, TransformerMixin):
             if pd.api.types.is_numeric_dtype(X_filt[c])
             and not pd.api.types.is_bool_dtype(X_filt[c])
         ]
-        self.categorical_cols_ = [
-            str(c) for c in X_filt.columns if str(c) not in set(self.numeric_cols_)
-        ]
+        non_num_cols = [str(c) for c in X_filt.columns if str(c) not in set(self.numeric_cols_)]
+
+        txt_strat = self.feature_engineering.text_strategy
+        if txt_strat == "none":
+            self.text_cols_: list[str] = []
+        elif self.feature_engineering.text_columns:
+            self.text_cols_ = [
+                c for c in self.feature_engineering.text_columns if c in set(non_num_cols)
+            ]
+        else:
+            self.text_cols_ = detect_free_text_columns(X_filt, non_num_cols)
+
+        self.categorical_cols_ = [c for c in non_num_cols if c not in set(self.text_cols_)]
 
         transformers: list[tuple[str, Any, list[str]]] = []
         if self.numeric_cols_:
@@ -581,6 +793,19 @@ class AdaptiveColumnPreprocessor(BaseEstimator, TransformerMixin):
                 ]
             )
             transformers.append(("cat", cat_pipe, self.categorical_cols_))
+
+        if self.text_cols_:
+            resolved_txt_mode = (
+                "tfidf_char"
+                if self.feature_engineering.text_strategy == "auto"
+                else self.feature_engineering.text_strategy
+            )
+            txt_featurizer = TextColumnFeaturizer(
+                strategy=resolved_txt_mode,
+                n_components=self.feature_engineering.text_svd_components,
+                embedding_model=self.feature_engineering.text_embedding_model,
+            )
+            transformers.append(("txt", txt_featurizer, self.text_cols_))
 
         self.ct_ = ColumnTransformer(transformers=transformers, remainder="drop")
         self.ct_.fit(X_filt)

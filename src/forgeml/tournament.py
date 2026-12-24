@@ -15,6 +15,7 @@ from sklearn.model_selection import (
     GroupShuffleSplit,
     KFold,
     StratifiedKFold,
+    TimeSeriesSplit,
     train_test_split,
 )
 
@@ -31,7 +32,13 @@ from forgeml.config import (
     RunMetadata,
     TaskType,
 )
-from forgeml.data.clean import apply_stage1_cleaning, discover_splits, load_dataframe
+from forgeml.data.clean import (
+    add_causal_time_features,
+    apply_stage1_cleaning,
+    discover_splits,
+    is_remote_uri,
+    load_dataframe,
+)
 from forgeml.progress import (
     RunProgress,
     get_active_progress,
@@ -49,6 +56,8 @@ SplitScheme = Literal[
     "holdout_80_20",
     "holdout_70_30",
     "train_val_test_70_15_15",
+    "time_series_cv",
+    "time_holdout_80_20",
 ]
 TournamentDepth = Literal["fast", "balanced", "thorough"]
 
@@ -72,6 +81,9 @@ class TournamentRequest(BaseModel):
     target_columns: list[str] = Field(default_factory=list)
     label_delimiter: str = ","
     group_column: str | None = None
+    time_column: str | None = None
+    entity_id_column: str | None = None
+    max_rows: int | None = Field(default=None, ge=10)
     models: list[str] = Field(default_factory=lambda: ["all"])
     custom_models: list[CustomModelEntry] = Field(default_factory=list)
     depth: TournamentDepth = "fast"
@@ -196,7 +208,16 @@ def _build_shared_splits(
 
     split_pairs: list[tuple[str, np.ndarray, np.ndarray]] = []
     for scheme in req.split_schemes:
-        if scheme in {"cv_5fold", "cv_3fold"}:
+        if scheme == "time_series_cv":
+            k_eff = min(5, max(2, n // 4 - 1))
+            if k_eff >= 2:
+                tscv = TimeSeriesSplit(n_splits=k_eff)
+                for tr, va in tscv.split(dev_df):
+                    split_pairs.append((scheme, tr, va))
+        elif scheme == "time_holdout_80_20":
+            cut = max(2, int(round(n * 0.8)))
+            split_pairs.append((scheme, idx_all[:cut], idx_all[cut:]))
+        elif scheme in {"cv_5fold", "cv_3fold"}:
             k = 5 if scheme == "cv_5fold" else 3
             if group_col and group_col in dev_df.columns:
                 n_grp = int(dev_df[group_col].nunique(dropna=True))
@@ -281,39 +302,74 @@ def run_auto_tournament(
             f"Loading & cleaning {req.dataset_path}; locking shared splits {req.split_schemes}...",
         )
 
-    discovered = discover_splits(req.dataset_path)
-    raw_df = (
-        load_dataframe(discovered["all"])
-        if "all" in discovered
-        else pd.concat([load_dataframe(p) for p in discovered.values()], ignore_index=True)
-    )
+    if is_remote_uri(req.dataset_path):
+        raw_df = load_dataframe(
+            req.dataset_path, max_rows=req.max_rows, time_column=req.time_column
+        )
+    else:
+        discovered = discover_splits(req.dataset_path)
+        raw_df = (
+            load_dataframe(discovered["all"], max_rows=req.max_rows, time_column=req.time_column)
+            if "all" in discovered
+            else pd.concat(
+                [
+                    load_dataframe(p, max_rows=req.max_rows, time_column=req.time_column)
+                    for p in discovered.values()
+                ],
+                ignore_index=True,
+            )
+        )
     cleaned_df, clean_prev = apply_stage1_cleaning(
         raw_df,
         cleaning=req.cleaning,
         target_column=req.target_column if req.task_type != "multilabel_classification" else None,
         group_column=req.group_column,
     )
+    if req.time_column and (
+        req.feature_engineering.time_lags or req.feature_engineering.rolling_windows
+    ):
+        cleaned_df = add_causal_time_features(
+            cleaned_df,
+            time_column=req.time_column,
+            target_column=req.target_column,
+            entity_id_column=req.entity_id_column,
+            lags=req.feature_engineering.time_lags,
+            rolling_windows=req.feature_engineering.rolling_windows,
+        )
 
     # Lock an untouched 20% test set for final winner verification; benchmark on 80% dev pool
-    strat_lock = (
-        cleaned_df[req.target_column]
-        if req.task_type == "classification"
-        and req.target_column
-        and int(cleaned_df[req.target_column].value_counts().min()) >= 4
-        else None
-    )
-    if req.group_column and req.group_column in cleaned_df.columns:
-        gss = GroupShuffleSplit(n_splits=1, test_size=0.2, random_state=req.seed)
-        dev_idx, _ = next(gss.split(cleaned_df, groups=cleaned_df[req.group_column]))
-        dev_df = cleaned_df.iloc[dev_idx].reset_index(drop=True)
-    else:
-        dev_df, _ = train_test_split(
-            cleaned_df,
-            test_size=0.2,
-            random_state=req.seed,
-            stratify=strat_lock,
+    if req.time_column and req.time_column in cleaned_df.columns:
+        ordered = cleaned_df.copy()
+        ordered["_forgeml_ts"] = pd.to_datetime(ordered[req.time_column], errors="coerce")
+        if ordered["_forgeml_ts"].isna().all():
+            ordered["_forgeml_ts"] = ordered[req.time_column]
+        ordered = (
+            ordered.sort_values("_forgeml_ts", kind="mergesort")
+            .drop(columns=["_forgeml_ts"])
+            .reset_index(drop=True)
         )
-        dev_df = dev_df.reset_index(drop=True)
+        cut_test = max(4, int(round(len(ordered) * 0.8)))
+        dev_df = ordered.iloc[:cut_test].reset_index(drop=True)
+    else:
+        strat_lock = (
+            cleaned_df[req.target_column]
+            if req.task_type == "classification"
+            and req.target_column
+            and int(cleaned_df[req.target_column].value_counts().min()) >= 4
+            else None
+        )
+        if req.group_column and req.group_column in cleaned_df.columns:
+            gss = GroupShuffleSplit(n_splits=1, test_size=0.2, random_state=req.seed)
+            dev_idx, _ = next(gss.split(cleaned_df, groups=cleaned_df[req.group_column]))
+            dev_df = cleaned_df.iloc[dev_idx].reset_index(drop=True)
+        else:
+            dev_df, _ = train_test_split(
+                cleaned_df,
+                test_size=0.2,
+                random_state=req.seed,
+                stratify=strat_lock,
+            )
+            dev_df = dev_df.reset_index(drop=True)
 
     shared_splits = _build_shared_splits(dev_df, req=req)
     candidates = _expand_candidates(req)
@@ -504,7 +560,14 @@ def run_auto_tournament(
                 target_columns=req.target_columns,
                 label_delimiter=req.label_delimiter,
                 group_column=req.group_column,
-                split_strategy="group_kfold" if req.group_column else "stratified_kfold",
+                time_column=req.time_column,
+                entity_id_column=req.entity_id_column,
+                max_rows=req.max_rows,
+                split_strategy=(
+                    "time_series_split"
+                    if req.time_column
+                    else ("group_kfold" if req.group_column else "stratified_kfold")
+                ),
                 test_size=0.2,
                 n_splits=5,
             ),

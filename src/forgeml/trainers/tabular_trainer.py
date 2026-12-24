@@ -854,7 +854,9 @@ class TabularTrainer(BaseTrainer):
         *,
         device: str,
     ) -> dict[str, float]:
-        folds = sorted(train_df["cv_fold"].unique().tolist())
+        is_ts = self.config.dataset.split_strategy == "time_series_split"
+        raw_folds = sorted(train_df["cv_fold"].unique().tolist())
+        folds = [f for f in raw_folds if f >= 0] if is_ts else raw_folds
         oof_preds = np.empty_like(y_train)
         oof_proba: np.ndarray | None = (
             np.zeros((len(train_df), self.n_classes_), dtype=float)
@@ -865,7 +867,7 @@ class TabularTrainer(BaseTrainer):
         tracker = get_active_progress()
         for fold_idx, fold in enumerate(folds, start=1):
             val_mask = (train_df["cv_fold"] == fold).to_numpy()
-            tr_mask = ~val_mask
+            tr_mask = (train_df["cv_fold"] < fold).to_numpy() if is_ts else ~val_mask
             X_f_tr = train_df.loc[tr_mask, self.feature_columns_]
             y_f_tr = y_train[tr_mask]
             X_f_val = train_df.loc[val_mask, self.feature_columns_]
@@ -892,10 +894,13 @@ class TabularTrainer(BaseTrainer):
         if tracker is not None:
             tracker.log(f"[Stage 2] Refitting final {self.config.adapter} on full train split...")
 
+        scored_mask = (
+            (train_df["cv_fold"] >= 0).to_numpy() if is_ts else np.ones(len(train_df), dtype=bool)
+        )
         raw = compute_tabular_metrics(
-            y_true=y_train,
-            y_pred=oof_preds,
-            y_proba=oof_proba,
+            y_true=y_train[scored_mask],
+            y_pred=oof_preds[scored_mask],
+            y_proba=oof_proba[scored_mask] if oof_proba is not None else None,
             task_type=self.config.task_type,
             n_classes=self.n_classes_,
         )
